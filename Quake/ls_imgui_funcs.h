@@ -1383,6 +1383,7 @@ static void LS_InitImGuiFuncs(lua_State* state)
 		{ "IsItemHovered", LS_global_imgui_IsItemHovered },
 		// * IsItemActive
 		// * IsItemFocused
+		// * IsItemDisabled
 		{ "IsItemClicked", LS_global_imgui_IsItemClicked },
 		// * IsItemVisible
 		// * IsItemEdited

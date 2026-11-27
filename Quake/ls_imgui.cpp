@@ -310,6 +310,8 @@ constexpr LS_ImGuiMember ls_imguistyle_members[] =
 	LS_IMGUI_STYLE_MEMBER(SeparatorTextAlign),
 	LS_IMGUI_STYLE_MEMBER(SeparatorTextBorderSize),
 	LS_IMGUI_STYLE_MEMBER(SeparatorTextPadding),
+	LS_IMGUI_STYLE_MEMBER(SymbolArrowSizeFactor),
+    LS_IMGUI_STYLE_MEMBER(SymbolArrowThicknessFactor),
 	LS_IMGUI_STYLE_MEMBER(TabBarBorderSize),
 	LS_IMGUI_STYLE_MEMBER(TabBorderSize),
 	LS_IMGUI_STYLE_MEMBER(TabCloseButtonMinWidthSelected),
