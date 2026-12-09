@@ -259,12 +259,27 @@ set(HELLO_IMGUI_SOURCES
 )
 
 set(IMGUI_COLOR_TEXT_EDIT_DIR Quake/ImGuiColorTextEdit)
+set(IMGUI_CTE_LANGUAGES_DIR ${IMGUI_COLOR_TEXT_EDIT_DIR}/languages)
 set(IMGUI_COLOR_TEXT_EDIT_SOURCES
 	${IMGUI_COLOR_TEXT_EDIT_DIR}/TextEditor.cpp
 	${IMGUI_COLOR_TEXT_EDIT_DIR}/TextEditor.h
-	${IMGUI_COLOR_TEXT_EDIT_DIR}/languages/TextEditorC.h
-	${IMGUI_COLOR_TEXT_EDIT_DIR}/languages/TextEditorCpp.h
-	${IMGUI_COLOR_TEXT_EDIT_DIR}/languages/TextEditorLua.h
+	${IMGUI_COLOR_TEXT_EDIT_DIR}/TextEditorLanguages.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorAngelScript.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorC.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorCpp.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorCs.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorGcode.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorGlsl.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorHlsl.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorJavaScript.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorJson.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorJulia.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorLua.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorMarkdown.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorPython.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorShell.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorSql.h
+	${IMGUI_CTE_LANGUAGES_DIR}/TextEditorWgsl.h
 )
 
 set(POSIX_SOURCES
