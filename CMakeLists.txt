@@ -262,6 +262,9 @@ set(IMGUI_COLOR_TEXT_EDIT_DIR Quake/ImGuiColorTextEdit)
 set(IMGUI_COLOR_TEXT_EDIT_SOURCES
 	${IMGUI_COLOR_TEXT_EDIT_DIR}/TextEditor.cpp
 	${IMGUI_COLOR_TEXT_EDIT_DIR}/TextEditor.h
+	${IMGUI_COLOR_TEXT_EDIT_DIR}/languages/TextEditorC.h
+	${IMGUI_COLOR_TEXT_EDIT_DIR}/languages/TextEditorCpp.h
+	${IMGUI_COLOR_TEXT_EDIT_DIR}/languages/TextEditorLua.h
 )
 
 set(POSIX_SOURCES
