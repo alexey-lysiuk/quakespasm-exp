@@ -32,6 +32,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif // USE_HELLO_IMGUI
 
 #include "ImGuiColorTextEdit/TextEditor.h"
+#include "ImGuiColorTextEdit/languages/TextEditorCpp.h"
+#include "ImGuiColorTextEdit/languages/TextEditorLua.h"
 
 extern "C"
 {
@@ -619,7 +621,7 @@ static const TextEditor::Language* QuakeEntitiesLanguage()
 
 	if (!initialized)
 	{
-		const TextEditor::Language* clanguage = TextEditor::Language::C();
+		const TextEditor::Language* clanguage = TextEditorC::getDefinition();
 
 		language.name = "Quake Entities";
 		language.singleLineComment = "//";
@@ -652,11 +654,11 @@ static int LS_value_ImGuiColorTextEdit_SetLanguage(lua_State* state)
 		break;
 
 	case 1:
-		language = TextEditor::Language::Cpp();
+		language = TextEditorCpp::getDefinition();
 		break;
 
 	case 2:
-		language = TextEditor::Language::Lua();
+		language = TextEditorLua::getDefinition();
 		break;
 
 	case 3:
