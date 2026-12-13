@@ -261,17 +261,17 @@ byte *Image_LoadTGA (FILE *fin, int *width, int *height)
 	targa_header.pixel_size = fgetc(fin);
 	targa_header.attributes = fgetc(fin);
 
-	if (targa_header.image_type==1)
+	if (targa_header.image_type==1 || targa_header.image_type==9)
 	{
 		if (targa_header.pixel_size != 8 || (targa_header.colormap_size != 15 && targa_header.colormap_size != 16 && targa_header.colormap_size != 24 && targa_header.colormap_size != 32) || targa_header.colormap_length > 256)
 			Sys_Error ("Image_LoadTGA: %s has an unsupported %ibit palette", loadfilename, targa_header.colormap_size);
 	}
 	else
 	{
-		if (targa_header.image_type!=2 && targa_header.image_type!=3 && targa_header.image_type!=10)
-			Sys_Error("Image_LoadTGA: %s is not a type 2, 3, or 10 targa (%i)", loadfilename, targa_header.image_type);
+		if (targa_header.image_type!=2 && targa_header.image_type!=3 && targa_header.image_type!=10 && targa_header.image_type!=11)
+			Sys_Error("Image_LoadTGA: %s is not a type 1, 2, 3, 9, 10, or 11 targa (%i)", loadfilename, targa_header.image_type);
 
-		if (targa_header.image_type == 3)
+		if (targa_header.image_type == 3 || targa_header.image_type == 11)
 		{
 			if (targa_header.colormap_type != 0 || targa_header.pixel_size != 8)
 				Sys_Error ("Image_LoadTGA: %s is not a 8bit grayscale targa", loadfilename);
@@ -367,6 +367,54 @@ byte *Image_LoadTGA (FILE *fin, int *width, int *height)
 				*pixbuf++ = gray; // G
 				*pixbuf++ = gray; // B
 				*pixbuf++ = 255; // A
+			}
+		}
+	}
+	else if (targa_header.image_type==9 || targa_header.image_type==11) // Runlength encoded paletted and grayscale images
+	{
+		byte palette[256*4];
+		int i, pos, packetHeader, packetSize, value;
+		qboolean paletted = targa_header.image_type == 9;
+		qboolean run;
+
+		if (paletted)
+		{
+			Image_ReadTGAPalette (buf, &targa_header, palette);
+		}
+
+		value = 0;
+		for (pos = 0; pos < numPixels; )
+		{
+			packetHeader = Buf_GetC(buf);
+			if (packetHeader < 0)
+				break;
+			packetSize = 1 + (packetHeader & 0x7f);
+			run = (packetHeader & 0x80) != 0;
+			if (run)
+				value = Buf_GetC(buf) & 0xff;
+
+			for (i = 0; i < packetSize && pos < numPixels; i++, pos++)
+			{
+				if (!run)
+					value = Buf_GetC(buf) & 0xff;
+
+				row = pos / columns;
+				column = pos % columns;
+				realrow = upside_down ? rows - 1 - row : row;
+				pixbuf = targa_rgba + (realrow*columns + column)*4;
+
+				if (paletted)
+				{
+					pixbuf[0] = palette[value*4+0];
+					pixbuf[1] = palette[value*4+1];
+					pixbuf[2] = palette[value*4+2];
+					pixbuf[3] = palette[value*4+3];
+				}
+				else
+				{
+					pixbuf[0] = pixbuf[1] = pixbuf[2] = value;
+					pixbuf[3] = 255;
+				}
 			}
 		}
 	}
