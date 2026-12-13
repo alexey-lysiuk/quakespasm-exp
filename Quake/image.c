@@ -183,6 +183,56 @@ qboolean Image_WriteTGA (const char *name, byte *data, int width, int height, in
 
 /*
 =============
+Image_ReadTGAPalette -- reads color map of 15, 16, 24 or 32 bits per entry
+=============
+*/
+static void Image_ReadTGAPalette (stdio_buffer_t *buf, const targaheader_t *header, byte *palette)
+{
+	int i;
+
+	for (i = 0; i < header->colormap_length; i++)
+	{
+		byte *p = palette + i*4;
+		int b, g, r, a = 255;
+
+		switch (header->colormap_size)
+		{
+		case 15:
+		case 16:
+			b = Buf_GetC(buf);
+			g = Buf_GetC(buf);
+			r = ((g << 8) | b) & 0xffff; // little-endian ARRRRRGG GGGBBBBB
+			b = (r & 0x1f) << 3;
+			g = ((r >> 5) & 0x1f) << 3;
+			r = ((r >> 10) & 0x1f) << 3;
+			b |= b >> 5;
+			g |= g >> 5;
+			r |= r >> 5;
+			break;
+		case 32:
+			b = Buf_GetC(buf);
+			g = Buf_GetC(buf);
+			r = Buf_GetC(buf);
+			a = Buf_GetC(buf);
+			break;
+		default: // 24
+			b = Buf_GetC(buf);
+			g = Buf_GetC(buf);
+			r = Buf_GetC(buf);
+			break;
+		}
+
+		p[0] = r;
+		p[1] = g;
+		p[2] = b;
+		p[3] = a;
+	}
+
+	memset (palette + header->colormap_length*4, 0, 256*4 - header->colormap_length*4);
+}
+
+/*
+=============
 Image_LoadTGA
 =============
 */
@@ -213,8 +263,8 @@ byte *Image_LoadTGA (FILE *fin, int *width, int *height)
 
 	if (targa_header.image_type==1)
 	{
-		if (targa_header.pixel_size != 8 || targa_header.colormap_size != 24 || targa_header.colormap_length > 256)
-			Sys_Error ("Image_LoadTGA: %s has an %ibit palette", loadfilename, targa_header.colormap_type);
+		if (targa_header.pixel_size != 8 || (targa_header.colormap_size != 15 && targa_header.colormap_size != 16 && targa_header.colormap_size != 24 && targa_header.colormap_size != 32) || targa_header.colormap_length > 256)
+			Sys_Error ("Image_LoadTGA: %s has an unsupported %ibit palette", loadfilename, targa_header.colormap_size);
 	}
 	else
 	{
@@ -250,15 +300,7 @@ byte *Image_LoadTGA (FILE *fin, int *width, int *height)
 		byte palette[256*4];
 		int i;
 		//palette data comes first
-		for (i = 0; i < targa_header.colormap_length; i++)
-		{	//this palette data is bgr.
-			palette[i*4+2] = Buf_GetC(buf);
-			palette[i*4+1] = Buf_GetC(buf);
-			palette[i*4+0] = Buf_GetC(buf);
-			palette[i*4+3] = 255;
-		}
-		for (i = targa_header.colormap_length*4; i < sizeof(palette); i++)
-			palette[i] = 0;
+		Image_ReadTGAPalette (buf, &targa_header, palette);
 		for(row=rows-1; row>=0; row--)
 		{
 			realrow = upside_down ? row : rows - 1 - row;
