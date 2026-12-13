@@ -28,9 +28,15 @@
 //
 
 TextEditor::TextEditor() {
+	// set default key mappings and palette
+	keyMappings.setDefaults();
 	SetPalette(defaultPalette);
 }
 
+
+//
+//	TextEditor::reset
+//
 
 void TextEditor::reset() {
 	document.clear();
@@ -62,6 +68,11 @@ bool TextEditor::render(const char* title, const ImVec2& size, ImGuiChildFlags c
 		firstFrame = false;
 	}
 
+	// cancel any previously unfinish transaction aggregations
+	if (transactions.isAggregating()) {
+		transactions.cancelAggregation();
+	}
+
 	// start a new child window
 	ImGui::SetNextWindowContentSize(totalSize);
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
@@ -89,21 +100,18 @@ bool TextEditor::render(const char* title, const ImVec2& size, ImGuiChildFlags c
 		cursorScreenPos = ImGui::GetCursorScreenPos();
 		visibleSize = ImGui::GetCurrentWindow()->InnerRect.GetSize();
 
-		// determine horizontal offsets for line numbers, decorations and text
+		// determine horizontal offsets for folding indicator, line numbers, decorations and text
+		foldIndicatorLeftOffset = config.leftMargin * glyphSize.x;
+		foldIndicatorRightOffset = config.lineFolding ? foldIndicatorLeftOffset + glyphSize.x : foldIndicatorLeftOffset;
+
+		lineNumberLeftOffset = foldIndicatorRightOffset;
+
 		if (config.showLineNumbers) {
 			const auto digits = static_cast<size_t>(std::log10(static_cast<float>(document.size() + 1)) + 1.0f);
-			lineNumberLeftOffset = config.leftMargin * glyphSize.x;
 			lineNumberRightOffset = lineNumberLeftOffset + digits * glyphSize.x;
 
 		} else {
-			lineNumberLeftOffset = 0.0f;
-			lineNumberRightOffset = 0.0f;
-		}
-
-		if (config.lineFolding) {
-			foldIndicatorOffset = lineNumberLeftOffset;
-			lineNumberLeftOffset += glyphSize.x;
-			lineNumberRightOffset += glyphSize.x;
+			lineNumberRightOffset = lineNumberLeftOffset;
 		}
 
 		if (decoratorWidth) {
@@ -208,7 +216,7 @@ bool TextEditor::render(const char* title, const ImVec2& size, ImGuiChildFlags c
 		if (ImGui::GetIO().ConfigFlags & (ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad)) {
 			// this is a series of hacks to get around Dear ImGui issues
 			// the text editor is a custom widget build on a ChildWindow
-			// this works great as a ChildWindow provides all required functionality (like scrolling)
+			// this works great as a ChildWindow provides all required functionality (like scrolling and clipping)
 			// ChildWindow does however not work well as a base class when navigation cursors are used
 			// ChildWindow has flags to avoid navigation cursors (e.g. ImGuiWindowFlags_NoNavInputs)
 			// ChildWindow does not have a flag to force navigation inputs (hence the need for these hacks)
@@ -248,6 +256,11 @@ bool TextEditor::render(const char* title, const ImVec2& size, ImGuiChildFlags c
 			delayedChangeCallback();
 			delayedChangeDetected = false;
 		}
+	}
+
+	// cancel any previously unfinish transaction aggregations
+	if (transactions.isAggregating()) {
+		transactions.cancelAggregation();
 	}
 
 	return documentChanged;
@@ -431,22 +444,27 @@ void TextEditor::renderTextMarkers() {
 void TextEditor::renderMatchingBracketLines() {
 	if (config.showMatchingBrackets && bracketeer.size()) {
 		const auto active = bracketeer.getEnclosingBrackets(cursors.getMain().getInteractiveEnd());
+
 		// render bracket pair lines
 		for (auto bracket = bracketeer.begin(); bracket < bracketeer.end(); bracket++) {
-			if (bracket->visible && bracket->end.line - bracket->start.line > 1) {
-				const auto column = std::min(docPos2VisPos(bracket->start).column, docPos2VisPos(bracket->end).column);
+			if (bracket->visible &&
+				document[bracket->start.line].foldingState != FoldingState::folded &&
+				document[bracket->start.line].foldingState != FoldingState::hidden) {
 
-				for (size_t i = bracket->start.line + 1; i < bracket->end.line; i++) {
-					const auto& line = document[i];
+				const auto startVisPos = docPos2VisPos(bracket->start);
+				const auto endVisPos = docPos2VisPos(bracket->end);
 
-					if (line.foldingState != FoldingState::hidden) {
-						const auto lineX = cursorScreenPos.x + textLeftOffset + column * glyphSize.x;
-						const auto startY = cursorScreenPos.y + line.row * glyphSize.y;
-						const auto endY = startY +  line.rows * glyphSize.y;
+				if (startVisPos.row <= lastVisibleRow &&
+					endVisPos.row >= firstVisibleRow &&
+					endVisPos.row - startVisPos.row > 1) {
 
-						const auto color = palette.get(bracket == active ? Color::matchingBracketActive : Color::whitespace);
-						drawList->AddLine(ImVec2(lineX, startY), ImVec2(lineX, endY), color);
-					}
+					const auto column = std::min(startVisPos.column, endVisPos.column);
+					const auto lineX = cursorScreenPos.x + textLeftOffset + column * glyphSize.x;
+					const auto startY = cursorScreenPos.y + std::max(startVisPos.row + 1, firstVisibleRow) * glyphSize.y;
+					const auto endY = cursorScreenPos.y + std::min(endVisPos.row, lastVisibleRow) * glyphSize.y;
+
+					const auto color = palette.get(bracket == active ? Color::matchingBracketActive : Color::whitespace);
+					drawList->AddLine(ImVec2(lineX, startY), ImVec2(lineX, endY), color);
 				}
 			}
 		}
@@ -617,8 +635,8 @@ void TextEditor::renderText() {
 			if (codepoint == '\t') {
 				if (config.showTabs && column >= firstRenderableColumn) {
 					const auto x1 = glyphPos.x + glyphSize.x * 0.3f;
+					const auto x2 = glyphPos.x + (config.showShortTabs ? glyphSize.x : glyphSize.x * static_cast<float>(glyph.columns) - 1.0f);
 					const auto y = glyphPos.y + fontSize * 0.5f;
-					const auto x2 = glyphPos.x + glyphSize.x;
 
 					ImVec2 p1, p2, p3, p4;
 					p1 = ImVec2(x1, y);
@@ -833,7 +851,7 @@ void TextEditor::renderFoldIndicators() {
 			if (typeSetter[i].section == 0) {
 				if (foldingState == FoldingState::foldable || foldingState == FoldingState::folded) {
 					const auto center = ImVec2(
-						ImGui::GetWindowPos().x + foldIndicatorOffset,
+						ImGui::GetWindowPos().x + foldIndicatorLeftOffset,
 						cursorScreenPos.y + glyphSize.y * i + fontSize / 2.0f);
 
 					const auto topLeft = center - ImVec2(glyphSize.x / 2.0f, fontSize / 2.0f);
@@ -1130,8 +1148,8 @@ void TextEditor::renderPopups() {
 	// render autocomplete popup
 	if (autocomplete.render(document, cursors, typeSetter, config.language, textLeftOffset, glyphSize)) {
 		// user picked a suggestion so insert it
-		const auto start = autocomplete.getStart();
-		const auto end = document.findWordEnd(start, true);
+		const auto start = autocomplete.getReplacementStart();
+		const auto end = autocomplete.getReplacementEnd(document);
 		const auto replacement = autocomplete.getReplacement();
 		replaceSectionText(start, end, replacement);
 	}
@@ -1214,175 +1232,41 @@ bool TextEditor::updateState() {
 
 void TextEditor::handleKeyboardInputs() {
 	if (ImGui::IsWindowFocused()) {
-		auto& io = ImGui::GetIO();
-		const auto macOS = io.ConfigMacOSXBehaviors;
+		bool eventHandled = false;
 
-		// ignore specific keys when autocomplete is active, they will be handled later
-		if (autocomplete.isActive() && autocomplete.isSpecialKeyPressed()) {
-			if (autocomplete.hasSuggestions()) {
-				return;
+		// handle auto complete (if required)
+		if (autocomplete.isConfigured()) {
+			// ignore specific keys here when autocomplete is active, they will be handled later
+			if (autocomplete.isActive() && autocomplete.isSpecialKeyPressed()) {
+				if (autocomplete.hasSuggestions()) {
+					eventHandled = true;
 
-			} else {
-				// cancel autocomplete when special keys are used without any suggestions
-				autocomplete.cancel();
-			}
-		}
-
-		// cursor movements and selections
-		if (ImGui::Shortcut(ImGuiKey_UpArrow, ImGuiInputFlags_Repeat)) { moveUp(1, false); }
-		else if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_UpArrow, ImGuiInputFlags_Repeat)) { moveUp(1, true); }
-		else if (ImGui::Shortcut(ImGuiKey_DownArrow, ImGuiInputFlags_Repeat)) { moveDown(1, false); }
-		else if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_DownArrow, ImGuiInputFlags_Repeat)) { moveDown(1, true); }
-
-		else if (ImGui::Shortcut((macOS ? ImGuiMod_Super : ImGuiMod_Alt) | ImGuiMod_Shift | ImGuiKey_LeftArrow)) { shrinkSelections(); }
-		else if (ImGui::Shortcut((macOS ? ImGuiMod_Super : ImGuiMod_Alt) | ImGuiMod_Shift | ImGuiKey_RightArrow)) { growSelections(); }
-
-		else if (ImGui::Shortcut(ImGuiKey_LeftArrow, ImGuiInputFlags_Repeat)) { moveLeft(false, false); }
-		else if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_LeftArrow, ImGuiInputFlags_Repeat)) { moveLeft(true, false); }
-		else if (ImGui::Shortcut((macOS ? ImGuiMod_Alt : ImGuiMod_Ctrl) | ImGuiKey_LeftArrow, ImGuiInputFlags_Repeat)) { moveLeft(false, true); }
-		else if (ImGui::Shortcut((macOS ? ImGuiMod_Alt : ImGuiMod_Ctrl) | ImGuiMod_Shift | ImGuiKey_LeftArrow, ImGuiInputFlags_Repeat)) { moveLeft(true, true); }
-
-		else if (ImGui::Shortcut(ImGuiKey_RightArrow, ImGuiInputFlags_Repeat)) { moveRight(false, false); }
-		else if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_RightArrow, ImGuiInputFlags_Repeat)) { moveRight(true, false); }
-		else if (ImGui::Shortcut((macOS ? ImGuiMod_Alt : ImGuiMod_Ctrl) | ImGuiKey_RightArrow, ImGuiInputFlags_Repeat)) { moveRight(false, true); }
-		else if (ImGui::Shortcut((macOS ? ImGuiMod_Alt : ImGuiMod_Ctrl) | ImGuiMod_Shift | ImGuiKey_RightArrow, ImGuiInputFlags_Repeat)) { moveRight(true, true); }
-
-		else if (ImGui::Shortcut(ImGuiKey_PageUp, ImGuiInputFlags_Repeat)) { moveUp(lastVisibleRow - firstVisibleRow - 2, false); }
-		else if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_PageUp, ImGuiInputFlags_Repeat)) { moveUp(lastVisibleRow - firstVisibleRow - 2, true); }
-		else if (ImGui::Shortcut(ImGuiKey_PageDown, ImGuiInputFlags_Repeat)) { moveDown(lastVisibleRow - firstVisibleRow - 2, false); }
-		else if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_PageDown, ImGuiInputFlags_Repeat)) { moveDown(lastVisibleRow - firstVisibleRow - 2, true); }
-
-		else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_UpArrow)) { moveToTop(false); }
-		else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Home)) { moveToTop(false); }
-		else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_UpArrow)) { moveToTop(true); }
-		else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Home)) { moveToTop(true); }
-
-		else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_DownArrow)) { moveToBottom(false); }
-		else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_End)) { moveToBottom(false); }
-		else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_DownArrow)) { moveToBottom(true); }
-		else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_End)) { moveToBottom(true); }
-
-		else if (ImGui::Shortcut(ImGuiKey_Home)) { moveToStartOfLine(false); }
-		else if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_Home)) { moveToStartOfLine(true); }
-
-		else if (ImGui::Shortcut(ImGuiKey_End)) { moveToEndOfLine(false); }
-		else if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_End)) { moveToEndOfLine(true); }
-
-		else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_A)) { selectAll(); }
-		else if (cursors.currentCursorHasSelection() && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_D)) { addNextOccurrence(false); }
-		else if (cursors.currentCursorHasSelection() && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Alt | ImGuiKey_D)) { addNextOccurrence(true); }
-		else if (cursors.currentCursorHasSelection() && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Alt | ImGuiKey_L)) { addNextOccurrence(true); }
-		else if (cursors.currentCursorHasSelection() && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_D)) { selectAllOccurrences(false); }
-		else if (cursors.currentCursorHasSelection() && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Alt | ImGuiMod_Shift | ImGuiKey_D)) { selectAllOccurrences(true); }
-
-		// clipboard operations
-		else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_X)) { cut(); }
-		else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Delete)) { cut(); }
-
-		else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_C)) { copy(); }
-		else if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Insert)) { copy(); }
-
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_V, ImGuiInputFlags_Repeat)) { paste(); }
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Insert, ImGuiInputFlags_Repeat)) { paste(); }
-
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Z, ImGuiInputFlags_Repeat)) { undo(); }
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z, ImGuiInputFlags_Repeat)) { redo(); }
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Y, ImGuiInputFlags_Repeat)) { redo(); }
-
-		// remove text
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiKey_Delete, ImGuiInputFlags_Repeat)) { handleDelete(false); }
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Alt | ImGuiKey_Delete, ImGuiInputFlags_Repeat)) { handleDelete(true); }
-
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiKey_Backspace, ImGuiInputFlags_Repeat)) { handleBackspace(false); }
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Alt | ImGuiKey_Backspace, ImGuiInputFlags_Repeat)) { handleBackspace(true); }
-
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_K)) { removeSelectedLines(); }
-
-		// text manipulation
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_LeftBracket, ImGuiInputFlags_Repeat)) { deindentLines(); }
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_RightBracket, ImGuiInputFlags_Repeat)) { indentLines(); }
-
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Alt | ImGuiKey_UpArrow)) { moveUpLines(); }
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Alt | ImGuiKey_DownArrow)) { moveDownLines(); }
-
-		else if (!config.readOnly && config.language && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Slash)) { toggleComments(); }
-		else if (!config.readOnly && config.language && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_L)) { toggleComments(); }
-
-		// find/replace support
-		else if (config.findReplaceEnabled && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_F)) {
-			if (autocomplete.isActive()) {
-				autocomplete.cancel();
-				findCancelledAutocomplete = true;
-			}
-
-			openFindReplace();
-		}
-
-		else if (config.findReplaceEnabled && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_F)) { findAll(); }
-		else if (config.findReplaceEnabled && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_G, ImGuiInputFlags_Repeat)) { findNext(); }
-
-		// autocomplete support
-		else if (!config.readOnly && ImGui::Shortcut(autocomplete.getTriggerShortcut())) {
-			// don't activate if we have multiple cursors active
-			if (cursors.hasMultiple()) {
-				// TODO: inform user
-
-			} else {
-				if (autocomplete.startShortcut(cursors)) {
-					makeCursorVisible();
+				} else {
+					// cancel autocomplete when special keys are used without any suggestions
+					autocomplete.cancel();
 				}
 			}
 		}
 
-		// change insert mode
-		else if (ImGui::Shortcut(ImGuiKey_Insert)) { config.overwrite = !config.overwrite; }
-
-		// handle new line
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiKey_Enter, ImGuiInputFlags_Repeat) ) { handleCharacter('\n'); }
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiKey_KeypadEnter, ImGuiInputFlags_Repeat)) { handleCharacter('\n'); }
-
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Enter, ImGuiInputFlags_Repeat)) { insertLineBelow(); }
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_KeypadEnter, ImGuiInputFlags_Repeat)) { insertLineBelow(); }
-
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_Enter, ImGuiInputFlags_Repeat)) { insertLineAbove(); }
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_KeypadEnter, ImGuiInputFlags_Repeat)) { insertLineAbove(); }
-
-		// handle tabs
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiKey_Tab, ImGuiInputFlags_Repeat)) {
-			if (cursors.anyHasSelection()) {
-				indentLines();
-
-			} else {
-				handleCharacter('\t');
-			}
-		}
-
-		else if (!config.readOnly && ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_Tab, ImGuiInputFlags_Repeat)) {
-				deindentLines();
-		}
-
-		// handle escape key
-		else if ((autocomplete.isActive() || findReplaceVisible || cursors.hasMultiple()) && ImGui::Shortcut(ImGuiKey_Escape)) {
-			if (autocomplete.isActive()) {
-				autocomplete.cancel();
-
-			} else if (findReplaceVisible) {
-				closeFindReplace();
-
-			} else if (cursors.hasMultiple()) {
-				cursors.clearAdditional();
+		// handle key mappings
+		for (auto i = keyMappings.begin(); !eventHandled && i < keyMappings.end(); i++) {
+			if (ImGui::Shortcut(i->keychord, i->flags)) {
+				performFunction(i->function, i->keychord);
+				eventHandled = true;
 			}
 		}
 
 		// handle regular text
+		auto& io = ImGui::GetIO();
+
 		if (!io.InputQueueCharacters.empty()) {
-			// ignore Ctrl inputs, but need to allow Alt+Ctrl as some keyboards (e.g. German) use AltGR (which is Alt+Ctrl) to input certain characters
+			// ignore Ctrl inputs, but need to allow Alt+Ctrl as some keyboards (e.g. German) use AltGR (which is Alt+Ctrl) to input certain glyphs
 			if (!(ImGui::IsKeyDown(ImGuiMod_Ctrl) && !ImGui::IsKeyDown(ImGuiMod_Alt)) && !config.readOnly) {
 				for (auto i = 0; i < io.InputQueueCharacters.size(); i++) {
-					const auto character = io.InputQueueCharacters[i];
+					const auto codepoint = io.InputQueueCharacters[i];
 
-					if (character == '\n' || character >= 32) {
-						handleCharacter(character);
+					if (codepoint == '\n' || codepoint >= 32) {
+						handleCharacter(codepoint);
 					}
 				}
 			}
@@ -1511,12 +1395,17 @@ void TextEditor::handleMouseInteractions() {
 		} else if (selectingText && overText) {
 			cursors.updateCurrentCursor(cursorPos);
 			makeCursorVisible();
+
+		} else if (selectingColumn && overText) {
+			selectColumn(mousePos);
+			makeCursorVisible();
 		}
 
 	// end minimap scroll (if required)
 	} else if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
 		miniMapIsScrollbar = false;
 		selectingText = false;
+		selectingColumn = false;
 
 	// ignore other interactions when the editor is not hovered
 	} else if (ImGui::IsWindowHovered()) {
@@ -1592,19 +1481,19 @@ void TextEditor::handleMouseInteractions() {
 						}
 					}
 
-					// select "word" if it wasn't a bracketed section
-					// run of whitespaces are considered "words" as are operator sequences
+					// select range of glyphs by category if it wasn't a bracketed section
 					if (!handled && !document.isEndOfLine(glyphPos)) {
-						const auto word = document.getWholeWord(glyphPos);
+						const auto range = document.getGlyphRangeByCategory(glyphPos);
 
-						if (word.start != word.end) {
-							cursors.updateCurrentCursor(word.start, word.end);
+						if (range.start != range.end) {
+							cursors.updateCurrentCursor(range.start, range.end);
 						}
 					}
 				}
 
 			} else {
 				// left mouse button single click
+				const auto columnCursor = ImGui::IsKeyDown(ImGuiMod_Shift) && ImGui::IsKeyDown(ImGuiMod_Alt);
 				const auto extendCursor = ImGui::IsKeyDown(ImGuiMod_Shift);
 
 				const auto addCursor = ImGui::GetIO().ConfigMacOSXBehaviors
@@ -1633,7 +1522,13 @@ void TextEditor::handleMouseInteractions() {
 
 				} else if (overText) {
 					// handle mouse clicks in text
-					if (extendCursor) {
+					if (columnCursor) {
+						selectColumn(mousePos);
+						autocomplete.cancel();
+						selectingText = false;
+						selectingColumn = true;
+
+					} else if (extendCursor) {
 						cursors.growCurrentCursor(cursorPos);
 						autocomplete.cancel();
 
@@ -1663,9 +1558,9 @@ void TextEditor::handleMouseInteractions() {
 				}
 			}
 
-		} else if (textHoverCallback && IsMousePosOverGlyph(ImGui::GetMousePos())) {
+		} else if (textHoverCallback && getWordAtMousePos(ImGui::GetMousePos()).size()) {
 			// capture position for text hover popup
-			popupDocPos = document.findWordStart(glyphPos, true);
+			popupDocPos = document.findWordStart(glyphPos);
 			const auto vizPos = docPos2VisPos(popupDocPos);
 
 			popupWindowPos = ImVec2(
@@ -1696,6 +1591,73 @@ void TextEditor::handleMouseInteractions() {
 
 
 //
+//
+//
+
+void TextEditor::performFunction(Function function, ImGuiKeyChord keychord) {
+	switch (function) {
+		case Function::moveUp: moveUp(1, false); break;
+		case Function::moveUpAndSelect: moveUp(1, true); break;
+		case Function::moveDown:moveDown(1, false); break;
+		case Function::moveDownAndSelect: moveDown(1, true); break;
+		case Function::shrinkSelections: shrinkSelections(); break;
+		case Function::growSelections: growSelections(); break;
+		case Function::moveLeft: moveLeft(false, false); break;
+		case Function::moveLeftAndSelect: moveLeft(true, false); break;
+		case Function::moveLeftFast: moveLeft(false, true); break;
+		case Function::moveLeftFastAndSelect: moveLeft(true, true); break;
+		case Function::moveRight: moveRight(false, false); break;
+		case Function::moveRightAndSelect: moveRight(true, false); break;
+		case Function::moveRightFast: moveRight(false, true); break;
+		case Function::moveRightFastAndSelect: moveRight(true, true); break;
+		case Function::movePageUp: moveUp(lastVisibleRow - firstVisibleRow - 2, false); break;
+		case Function::movePageUpAndSelect: moveUp(lastVisibleRow - firstVisibleRow - 2, true); break;
+		case Function::movePageDown: moveDown(lastVisibleRow - firstVisibleRow - 2, false); break;
+		case Function::movePageDownAndSelect: moveDown(lastVisibleRow - firstVisibleRow - 2, true); break;
+		case Function::moveToTop: moveToTop(false); break;
+		case Function::moveToTopAndSelect: moveToTop(true); break;
+		case Function::moveToBottom: moveToBottom(false); break;
+		case Function::moveToBottomAndSelect: moveToBottom(true); break;
+		case Function::moveToStartOfLine: moveToStartOfLine(false); break;
+		case Function::moveToStartOfLineAndSelect: moveToStartOfLine(true); break;
+		case Function::moveToEndOfLine: moveToEndOfLine(false); break;
+		case Function::moveToEndOfLineAndSelect: moveToEndOfLine(true); break;
+		case Function::selectAll: selectAll(); break;
+		case Function::addNextOccurrence: if (cursors.currentCursorHasSelection()) addNextOccurrence(false); break;
+		case Function::addNextWholeWordOccurrence: if (cursors.currentCursorHasSelection()) addNextOccurrence(true); break;
+		case Function::selectAllOccurrence: if (cursors.currentCursorHasSelection()) selectAllOccurrences(false); break;
+		case Function::selectAllWholeWordOccurrence: if (cursors.currentCursorHasSelection()) selectAllOccurrences(true); break;
+		case Function::cut: cut(); break;
+		case Function::copy: copy(); break;
+		case Function::paste: if (!config.readOnly) paste(); break;
+		case Function::undo: if (!config.readOnly) undo(); break;
+		case Function::redo: if (!config.readOnly) redo(); break;
+		case Function::triggerAutoComplete: if(!config.readOnly) triggerAutoComplete(); break;
+		case Function::handleDelete: if (!config.readOnly) handleDelete(false); break;
+		case Function::handleDeleteWholeWord: if (!config.readOnly) handleDelete(true); break;
+		case Function::handleBackspace: if (!config.readOnly) handleBackspace(false); break;
+		case Function::handleBackspaceWholeWord: if (!config.readOnly) handleBackspace(true); break;
+		case Function::removeSelectedLines: if (!config.readOnly) removeSelectedLines(); break;
+		case Function::deindentLines: if (!config.readOnly) deindentLines(); break;
+		case Function::indentLines: if (!config.readOnly) indentLines(); break;
+		case Function::moveUpLines: if (!config.readOnly) moveUpLines(); break;
+		case Function::moveDownLines: if (!config.readOnly) moveDownLines(); break;
+		case Function::toggleComments: if (!config.readOnly) toggleComments(); break;
+		case Function::openFindReplace: openFindReplace(); break;
+		case Function::findAll: findAll(); break;
+		case Function::findNext: findNext(); break;
+		case Function::toggleInsertMode: config.overwrite = !config.overwrite; break;
+		case Function::handleEnter: if (!config.readOnly) handleCharacter('\n'); break;
+		case Function::insertLineBelow: if (!config.readOnly) insertLineBelow(); break;
+		case Function::insertLineAbove: if (!config.readOnly) insertLineAbove(); break;
+		case Function::handleTab: if (!config.readOnly) handleTab(); break;
+		case Function::handleEscape: handleEscape(); break;
+		case Function::custom: if (customFunctionCallback) customFunctionCallback(keychord); break;
+	}
+}
+
+
+//
 //	TextEditor::isDocPosVisible
 //
 
@@ -1710,6 +1672,78 @@ bool TextEditor::isDocPosVisible(DocPos docPos) const {
 			visPos.row >= firstVisibleRow && visPos.row < lastVisibleRow &&
 			visPos.column >= firstVisibleColumn && visPos.column < lastVisibleColumn;
 	}
+}
+
+
+//
+//	TextEditor::adjustPosForInsert
+//
+
+TextEditor::DocPos TextEditor::adjustPosForInsert(DocPos pos, const std::string_view& text) {
+	auto i = text.begin();
+	const auto end = text.end();
+
+	while (i < end) {
+		ImWchar codepoint;
+		i = CodePoint::read(i, end, &codepoint);
+
+		if (codepoint == '\n') {
+			pos = DocPos(pos.line + 1, 0);
+
+		} else if (codepoint != '\r') {
+			pos.index++;
+		}
+	}
+
+	return pos;
+}
+
+
+//
+//	TextEditor::adjustPosForInsert
+//
+
+TextEditor::DocPos TextEditor::adjustPosForInsert(DocPos pos, DocPos start, DocPos end) {
+	if (pos < start) {
+		return pos;
+	}
+
+	if (pos.line == start.line) {
+		pos.index += end.index - start.index;
+	}
+
+	pos.line += end.line - start.line;
+	return pos;
+}
+
+
+//
+//	TextEditor::adjustPosForDelete
+//
+
+TextEditor::DocPos TextEditor::adjustPosForDelete(DocPos pos, DocPos start, DocPos end) {
+	if (pos <= start) {
+		return pos;
+	}
+
+	if (pos < end) {
+		return start;
+	}
+
+	if (start.line == end.line) {
+		if (pos.line == end.line) {
+			pos.index -= end.index - start.index;
+		}
+
+	} else {
+		pos.line -= end.line - start.line;
+
+		if (pos.line == end.line) {
+			pos.index -= end.index;
+		}
+	}
+
+	return pos;
 }
 
 
@@ -1803,7 +1837,17 @@ void TextEditor::growSelections() {
 			const auto pos = cursor.getSelectionEnd();
 			const auto start = document.findWordStart(pos);
 			const auto end = document.findWordEnd(pos);
-			cursor.update(start, end);
+
+			if (start != end) {
+				cursor.update(start, end);
+
+			} else {
+				const auto bracket = bracketeer.getEnclosingBrackets(pos, pos);
+
+				if (bracket != bracketeer.end()) {
+					cursor.update(document.getRight(bracket->start), bracket->end);
+				}
+			}
 		}
 	}
 }
@@ -1831,6 +1875,49 @@ void TextEditor::shrinkSelections() {
 					cursor.update(bracket->start, document.getRight(bracket->end));
 				}
 			}
+		}
+	}
+}
+
+
+//
+//	TextEditor::selectColumn
+//
+
+void TextEditor::selectColumn(ImVec2 mousePos) {
+	size_t row = static_cast<size_t>(std::round(mousePos.y / glyphSize.y));
+	size_t column = static_cast<size_t>(std::round((mousePos.x - textLeftOffset) / glyphSize.x));
+
+	if (mousePos.y < 0.0f) {
+		row = 0;
+
+	} else if (row >= typeSetter.size()) {
+		row = typeSetter.size() - 1;
+	}
+
+	if (mousePos.x < 0.0f) {
+		column = 0;
+	}
+
+	auto end = VisPos(row, column);
+	auto& mainCursor = cursors.getMain();
+	auto mainCursorStart = mainCursor.getInteractiveStart();
+
+	mainCursor.update(visPos2DocPos(normalizePos(VisPos(docPos2VisPos(mainCursorStart).row, column))));
+	cursors.clearAdditional();
+
+	auto start = docPos2VisPos(mainCursorStart);
+	auto left = std::min(start.column, end.column);
+	auto right = std::max(start.column, end.column);
+
+	if (end >= start) {
+		for (size_t i = start.row + 1; i <= end.row; i++) {
+			cursors.addCursor(visPos2DocPos(VisPos(i, left)), visPos2DocPos(VisPos(i, right)));
+		}
+
+	} else {
+		for (size_t i = end.row; i < start.row; i++) {
+			cursors.addCursor(visPos2DocPos(VisPos(i, left)), visPos2DocPos(VisPos(i, right)));
 		}
 	}
 }
@@ -1918,6 +2005,17 @@ void TextEditor::undo() {
 void TextEditor::redo() {
 	if (transactions.canRedo()) {
 		transactions.redo(config, document, cursors);
+		makeCursorVisible();
+	}
+}
+
+
+//
+//	TextEditor::triggerAutoComplete
+//
+
+void TextEditor::triggerAutoComplete() {
+	if (!cursors.hasMultiple() && autocomplete.startOnShortcut(cursors)) {
 		makeCursorVisible();
 	}
 }
@@ -2022,7 +2120,7 @@ std::string TextEditor::getWordAtMousePos(const ImVec2& mousePos) const {
 		const DocPos docPos = getDocPosAtMousePos(mousePos);
 
 		// Find word boundaries and extract text
-		const auto word = document.getWholeWord(docPos, true);
+		const auto word = document.getWholeWord(docPos);
 		return document.getSectionText(word.start, word.end);
 
 	} else {
@@ -2130,7 +2228,33 @@ void TextEditor::handlePossibleScrolling() {
 	}
 
 	if (scrollY >= 0.0f) {
-		ImGui::SetScrollY(scrollY);
+		if (config.smoothScrolling) {
+			smoothScrollTargetY = scrollY;
+			smoothScrollTime = 0.0f;
+
+		} else {
+			ImGui::SetScrollY(scrollY);
+			smoothScrollTargetY = -1.0f;
+		}
+	}
+
+	// running smooth scroll: a fast ease toward its target, which it reaches after smoothScrollDuration
+	// the user's own scrolling stops it
+	if (smoothScrollTargetY >= 0.0f) {
+		smoothScrollTime += ImGui::GetIO().DeltaTime;
+
+		if (ImGui::IsWindowHovered() && ImGui::GetIO().MouseWheel != 0.0f) {
+			smoothScrollTargetY = -1.0f;
+
+		} else if (smoothScrollTime >= smoothScrollDuration) {
+			ImGui::SetScrollY(smoothScrollTargetY);
+			smoothScrollTargetY = -1.0f;
+
+		} else {
+			const auto current = ImGui::GetScrollY();
+			const auto step = 1.0f - std::exp(-ImGui::GetIO().DeltaTime * 18.0f);
+			ImGui::SetScrollY(current + (smoothScrollTargetY - current) * step);
+		}
 	}
 }
 
@@ -2429,13 +2553,13 @@ void TextEditor::moveDown(size_t rows, bool select) {
 //	TextEditor::moveLeft
 //
 
-void TextEditor::moveLeft(bool select, bool wordMode) {
+void TextEditor::moveLeft(bool select, bool fast) {
 	for (auto& cursor : cursors) {
-		if (cursor.hasSelection() && !select && !wordMode) {
+		if (cursor.hasSelection() && !select && !fast) {
 			cursor.resetToStart();
 
 		} else {
-			cursor.update(document.getLeft(cursor.getInteractiveEnd(), wordMode), select);
+			cursor.update(document.getLeft(cursor.getInteractiveEnd(), fast), select);
 		}
 	}
 
@@ -2448,13 +2572,13 @@ void TextEditor::moveLeft(bool select, bool wordMode) {
 //	TextEditor::moveRight
 //
 
-void TextEditor::moveRight(bool select, bool wordMode) {
+void TextEditor::moveRight(bool select, bool fast) {
 	for (auto& cursor : cursors) {
-		if (cursor.hasSelection() && !select && !wordMode) {
+		if (cursor.hasSelection() && !select && !fast) {
 			cursor.resetToEnd();
 
 		} else {
-			cursor.update(document.getRight(cursor.getInteractiveEnd(), wordMode), select);
+			cursor.update(document.getRight(cursor.getInteractiveEnd(), fast), select);
 		}
 	}
 
@@ -2467,28 +2591,28 @@ void TextEditor::moveRight(bool select, bool wordMode) {
 //	TextEditor::moveTo
 //
 
-void TextEditor::moveTo(DocPos coordinate, bool select) {
+void TextEditor::moveTo(DocPos pos, bool select) {
 	cursors.clearAdditional();
-	cursors.updateCurrentCursor(coordinate, select);
+	cursors.updateCurrentCursor(pos, select);
 	makeCursorVisible();
 	navigatingVertically = false;
 }
 
 
 //
-//	TextEditor::handleCharacter
+//	TextEditor::handlecodepoint
 //
 
-void TextEditor::handleCharacter(ImWchar character) {
+void TextEditor::handleCharacter(ImWchar codepoint) {
 	const auto transaction = startTransaction(false);
 
-	const auto opener = character;
+	const auto opener = codepoint;
 	const auto isPaired = !config.overwrite && config.completePairedGlyphs && CodePoint::isPairOpener(opener);
 	const auto closer = CodePoint::toPairCloser(opener);
 
-	// ignore input if it was the closing character for a pair that was automatically inserted
+	// ignore input if it was the closing codepoint for a pair that was automatically inserted
 	if (completePairCloser) {
-		if (completePairCloser == character && completePairLocation == cursors.getCurrent().getSelectionEnd()) {
+		if (completePairCloser == codepoint && completePairLocation == cursors.getCurrent().getSelectionEnd()) {
 			completePairCloser = 0;
 			moveRight(false, false);
 			return;
@@ -2536,7 +2660,7 @@ void TextEditor::handleCharacter(ImWchar character) {
 		completePairCloser = closer;
 		completePairLocation = cursors.getCurrent().getSelectionEnd();
 
-	} else if (!config.overwrite && config.autoIndent && character == '\n') {
+	} else if (!config.overwrite && config.autoIndent && codepoint == '\n') {
 		// handle auto indent case
 		autoIndentAllCursors(transaction);
 
@@ -2556,17 +2680,15 @@ void TextEditor::handleCharacter(ImWchar character) {
 			}
 		}
 
-		// just insert a regular character
+		// just insert a regular codepoint
 		char utf8[4];
-		insertTextIntoAllCursors(transaction, std::string_view(utf8, CodePoint::write(utf8, character)));
+		insertTextIntoAllCursors(transaction, std::string_view(utf8, CodePoint::write(utf8, codepoint)));
 	}
 
 	endTransaction(transaction);
 
-	if (CodePoint::isWord(character)) {
-		if (!cursors.hasMultiple() && autocomplete.startTyping(cursors)) {
-			makeCursorVisible();
-		}
+	if (!cursors.hasMultiple() && autocomplete.startOnCodePoint(cursors, codepoint)) {
+		makeCursorVisible();
 	}
 }
 
@@ -2578,7 +2700,7 @@ void TextEditor::handleCharacter(ImWchar character) {
 void TextEditor::handleBackspace(bool wordMode) {
 	const auto transaction = startTransaction(false);
 
-	// remove selections or characters to the left of the cursor
+	// remove selections or glyphs to the left of the cursor
 	for (auto cursor = cursors.begin(); cursor < cursors.end(); cursor++) {
 		const auto start = cursor->hasSelection() ? cursor->getSelectionStart() : document.getLeft(cursor->getSelectionStart(), wordMode);
 		const auto end = cursor->getSelectionEnd();
@@ -2598,7 +2720,7 @@ void TextEditor::handleBackspace(bool wordMode) {
 void TextEditor::handleDelete(bool wordMode) {
 	const auto transaction = startTransaction(false);
 
-	// remove selections or characters to the right of the cursor
+	// remove selections or glyphs to the right of the cursor
 	for (auto cursor = cursors.begin(); cursor < cursors.end(); cursor++) {
 		const auto start = cursor->getSelectionStart();
 		const auto end = cursor->hasSelection() ? cursor->getSelectionEnd() : document.getRight(cursor->getSelectionEnd(), wordMode);
@@ -2608,6 +2730,37 @@ void TextEditor::handleDelete(bool wordMode) {
 	}
 
 	endTransaction(transaction);
+}
+
+
+//
+//	TextEditor::handleTab
+//
+
+void TextEditor::handleTab() {
+	if (cursors.anyHasSelection()) {
+		indentLines();
+
+	} else {
+		handleCharacter('\t');
+	}
+}
+
+
+//
+//	TextEditor::handleEscape
+//
+
+void TextEditor::handleEscape() {
+	if (autocomplete.isActive()) {
+		autocomplete.cancel();
+
+	} else if (findReplaceVisible) {
+		closeFindReplace();
+
+	} else if (cursors.hasMultiple()) {
+		cursors.clearAdditional();
+	}
 }
 
 
@@ -3182,7 +3335,7 @@ void TextEditor::autoIndentAllCursors(std::shared_ptr<Transaction> transaction) 
 			cursors.adjustForDelete(cursor, start, end);
 		}
 
-		// get previous and next character
+		// get previous and next codepoint
 		auto index = start.index;
 		const auto& line = document[start.line];
 		const ImWchar previousChar = index > 0 ? line[index - 1].codepoint : 0;
@@ -3213,9 +3366,17 @@ void TextEditor::autoIndentAllCursors(std::shared_ptr<Transaction> transaction) 
 
 		// handle special cases
 		if (previousChar == CodePoint::openCurlyBracket || previousChar == CodePoint::openSquareBracket) {
-			// add to an existing block
-			insert += "\t";
-			newCursorIndex++;
+			if (config.insertSpacesOnTabs) {
+				for (size_t i = 0; i < config.tabSize; i++) {
+					insert += " ";
+				}
+
+				newCursorIndex += config.tabSize;
+
+			} else {
+				insert += "\t";
+				newCursorIndex++;
+			}
 
 			if ((previousChar == CodePoint::openCurlyBracket && nextChar == CodePoint::closeCurlyBracket) ||
 				(previousChar == CodePoint::openSquareBracket && nextChar == CodePoint::closeSquareBracket)) {
@@ -3266,15 +3427,219 @@ void TextEditor::deleteText(std::shared_ptr<Transaction> transaction, DocPos sta
 
 
 //
-//	TextEditor::SetLanguage
+//	TextEditor::KeyMappings::setDefaults
 //
 
-void TextEditor::SetLanguage(const Language* language) {
-	config.language = language;
+void TextEditor::KeyMappings::setDefaults() {
+	// compile time default to check for MacOS
+#ifdef __APPLE__
+	auto macOS = true;
 
-	if (languageChangeCallback) {
-		languageChangeCallback();
+#else
+	auto macOS = false;
+#endif
+
+	// runtime default only available after Dear ImGui has an initialized context
+	if (GImGui) {
+		macOS = GImGui->IO.ConfigMacOSXBehaviors;
 	}
+
+	clear();
+
+	// cursor movements and selections
+	insertMapping(ImGuiKey_UpArrow,																	true,	Function::moveUp);
+	insertMapping(ImGuiMod_Shift | ImGuiKey_UpArrow,												true,	Function::moveUpAndSelect);
+	insertMapping(ImGuiKey_DownArrow,																true,	Function::moveDown);
+	insertMapping(ImGuiMod_Shift | ImGuiKey_DownArrow,												true,	Function::moveDownAndSelect);
+
+	insertMapping((macOS ? ImGuiMod_Super : ImGuiMod_Alt) | ImGuiMod_Shift | ImGuiKey_LeftArrow,	false,	Function::shrinkSelections);
+	insertMapping((macOS ? ImGuiMod_Super : ImGuiMod_Alt) | ImGuiMod_Shift | ImGuiKey_RightArrow,	false,	Function::growSelections);
+
+	insertMapping(ImGuiKey_LeftArrow,																true,	Function::moveLeft);
+	insertMapping(ImGuiMod_Shift | ImGuiKey_LeftArrow,												true,	Function::moveLeftAndSelect);
+	insertMapping((macOS ? ImGuiMod_Alt : ImGuiMod_Ctrl) | ImGuiKey_LeftArrow,						true,	Function::moveLeftFast);
+	insertMapping((macOS ? ImGuiMod_Alt : ImGuiMod_Ctrl) | ImGuiMod_Shift | ImGuiKey_LeftArrow,		true,	Function::moveLeftFastAndSelect);
+
+	insertMapping(ImGuiKey_RightArrow,																true,	Function::moveRight);
+	insertMapping(ImGuiMod_Shift | ImGuiKey_RightArrow,												true,	Function::moveRightAndSelect);
+	insertMapping((macOS ? ImGuiMod_Alt : ImGuiMod_Ctrl) | ImGuiKey_RightArrow,						true,	Function::moveRightFast);
+	insertMapping((macOS ? ImGuiMod_Alt : ImGuiMod_Ctrl) | ImGuiMod_Shift | ImGuiKey_RightArrow,	true,	Function::moveRightFastAndSelect);
+
+	insertMapping(ImGuiKey_PageUp,																	true,	Function::movePageUp);
+	insertMapping(ImGuiMod_Shift | ImGuiKey_PageUp,													true,	Function::movePageUpAndSelect);
+	insertMapping(ImGuiKey_PageDown,																true,	Function::movePageDown);
+	insertMapping(ImGuiMod_Shift | ImGuiKey_PageDown,												true,	Function::movePageDownAndSelect);
+
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_UpArrow,													false,	Function::moveToTop);
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_Home,													false,	Function::moveToTop);
+	insertMapping(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_UpArrow,								false,	Function::moveToTopAndSelect);
+	insertMapping(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Home,									false,	Function::moveToTopAndSelect);
+
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_DownArrow,												false,	Function::moveToBottom);
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_End,														false,	Function::moveToBottom);
+	insertMapping(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_DownArrow,								false,	Function::moveToBottomAndSelect);
+	insertMapping(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_End,									false,	Function::moveToBottomAndSelect);
+
+	insertMapping(ImGuiKey_Home,																	false,	Function::moveToStartOfLine);
+	insertMapping(ImGuiMod_Shift | ImGuiKey_Home,													false,	Function::moveToStartOfLineAndSelect);
+
+	insertMapping(ImGuiKey_End,																		false,	Function::moveToEndOfLine);
+	insertMapping(ImGuiMod_Shift | ImGuiKey_End,													false,	Function::moveToEndOfLineAndSelect);
+
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_A,														false,	Function::selectAll);
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_D,														false,	Function::addNextOccurrence);
+	insertMapping(ImGuiMod_Ctrl | ImGuiMod_Alt | ImGuiKey_D,										false,	Function::addNextWholeWordOccurrence);
+	insertMapping(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_L,										false,	Function::addNextWholeWordOccurrence);
+	insertMapping(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_D,										false,	Function::selectAllOccurrence);
+	insertMapping(ImGuiMod_Ctrl | ImGuiMod_Alt | ImGuiMod_Shift | ImGuiKey_D,						false,	Function::selectAllWholeWordOccurrence);
+
+	// clipboard operations
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_X,														false,	Function::cut);
+
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_C,														false,	Function::copy);
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_Insert,													false,	Function::copy);
+
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_V,														true,	Function::paste);
+	insertMapping(ImGuiMod_Shift | ImGuiKey_Insert,													true,	Function::paste);
+
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_Z,														true,	Function::undo);
+	insertMapping(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z,										true,	Function::redo);
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_Y,														true,	Function::redo);
+
+	// remove text
+	insertMapping(ImGuiKey_Delete,																	true,	Function::handleDelete);
+	insertMapping(ImGuiMod_Shift | ImGuiKey_Delete,													true,	Function::handleDelete);
+	insertMapping((macOS ? ImGuiMod_Alt : ImGuiMod_Ctrl) | ImGuiKey_Delete,							true,	Function::handleDeleteWholeWord);
+
+	insertMapping(ImGuiKey_Backspace,																true,	Function::handleBackspace);
+	insertMapping(ImGuiMod_Shift | ImGuiKey_Backspace,												true,	Function::handleBackspace);
+	insertMapping((macOS ? ImGuiMod_Alt : ImGuiMod_Ctrl) | ImGuiKey_Backspace,						true,	Function::handleBackspaceWholeWord);
+
+	insertMapping(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_K,										false,	Function::removeSelectedLines);
+
+	// autocomplete
+	insertMapping((macOS ? ImGuiMod_Super : ImGuiMod_Ctrl) | ImGuiKey_Space,						false,	Function::triggerAutoComplete);
+
+	// text manipulation
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_LeftBracket,												true,	Function::deindentLines);
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_RightBracket,											true,	Function::indentLines);
+
+	insertMapping(ImGuiMod_Alt | ImGuiKey_UpArrow,													false,	Function::moveUpLines);
+	insertMapping(ImGuiMod_Alt | ImGuiKey_DownArrow,												false,	Function::moveDownLines);
+
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_Slash,													false,	Function::toggleComments);
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_L,														false,	Function::toggleComments);
+
+	// find/replace support
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_F,														false,	Function::openFindReplace);
+	insertMapping(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_F,										false,	Function::findAll);
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_G,														false,	Function::findNext);
+
+	// toggle insert mode
+	insertMapping(ImGuiKey_Insert,																	false,	Function::toggleInsertMode);
+
+	// handle enter
+	insertMapping(ImGuiKey_Enter,																	true,	Function::handleEnter);
+	insertMapping(ImGuiKey_KeypadEnter,																true,	Function::handleEnter);
+
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_Enter,													true,	Function::insertLineBelow);
+	insertMapping(ImGuiMod_Ctrl | ImGuiKey_KeypadEnter,												true,	Function::insertLineBelow);
+
+	insertMapping(ImGuiMod_Shift | ImGuiKey_Enter,													true,	Function::insertLineAbove);
+	insertMapping(ImGuiMod_Shift | ImGuiKey_KeypadEnter,											true,	Function::insertLineAbove);
+
+	// handle tabs
+	insertMapping(ImGuiKey_Tab,																		true,	Function::handleTab);
+	insertMapping(ImGuiMod_Shift | ImGuiKey_Tab,													true,	Function::deindentLines);
+
+	// handle escape key
+	insertMapping(ImGuiKey_Escape,																	false,	Function::handleEscape);
+}
+
+
+//
+//	TextEditor::KeyMappings::insertMapping
+//
+
+void TextEditor::KeyMappings::insertMapping(ImGuiKeyChord keychord, bool repeat, Function function) {
+	deleteMapping(keychord);
+	emplace_back(keychord, repeat ? ImGuiInputFlags_Repeat : ImGuiInputFlags_None, function);
+	keychords.emplace(keychord);
+}
+
+
+//
+//	TextEditor::KeyMappings::deleteMapping
+//
+
+void TextEditor::KeyMappings::deleteMapping(ImGuiKeyChord keychord) {
+	if (keychords.find(keychord) != keychords.end()) {
+		erase(std::remove_if(begin(), end(), [keychord](KeyMapping& keyMapping) {
+			return keyMapping.keychord == keychord;
+		}), end());
+
+		keychords.erase(keychord);
+	}
+}
+
+
+//
+//	TextEditor::Changes::validateAndOrder
+//
+
+std::optional<TextEditor::Changes> TextEditor::Changes::validateAndOrder(const TextEditor& editor) const {
+	// validate all coordinates
+	for (auto& change : *this) {
+		if (!editor.isValidPos(change.start)) {
+			return std::nullopt;
+		}
+
+		if (!change.insert && (!editor.isValidPos(change.end) || change.end < change.start)) {
+			return std::nullopt;
+		}
+	}
+
+	// create clone of changes
+	Changes changes = *this;
+
+	// reverse sort
+	std::sort(changes.begin(), changes.end(), [](const Change& lhs, const Change& rhs) {
+		return lhs.start > rhs.start;
+	});
+
+	// detect overlaps
+	for (size_t i = 1; i < changes.size(); i++) {
+		const auto& previous = changes[i - 1];
+		const auto& current = changes[i];
+
+		if (!current.insert && current.end > previous.start) {
+			return std::nullopt;
+		}
+	}
+
+	return changes;
+}
+
+
+//
+//	TextEditor::Changes::applyChangesToPosition
+//
+
+TextEditor::DocPos TextEditor::Changes::applyChangesToPosition(const TextEditor& editor, DocPos pos) const {
+	// ensure position is in range
+	pos = editor.normalizePos(pos);
+
+	// apply all changes
+	for (auto& change : *this) {
+		if (change.insert) {
+			pos = adjustPosForInsert(pos, change.start, change.end);
+
+		} else {
+			pos = adjustPosForDelete(pos, change.start, change.end);
+		}
+	}
+
+	return pos;
 }
 
 
@@ -3303,48 +3668,12 @@ void TextEditor::Cursor::grow(DocPos position) {
 
 
 //
-//	TextEditor::Cursor::adjustCoordinateForInsert
-//
-
-TextEditor::DocPos TextEditor::Cursor::adjustCoordinateForInsert(DocPos position, DocPos insertStart, DocPos insertEnd) {
-	if (position.line == insertStart.line) {
-		position.index += insertEnd.index - insertStart.index;
-	}
-
-	position.line += insertEnd.line - insertStart.line;
-	return position;
-}
-
-
-//
 //	TextEditor::Cursor::adjustForInsert
 //
 
 void TextEditor::Cursor::adjustForInsert(DocPos insertStart, DocPos insertEnd) {
-	start = adjustCoordinateForInsert(start, insertStart, insertEnd);
-	end = adjustCoordinateForInsert(end, insertStart, insertEnd);
-}
-
-
-//
-//	TextEditor::Cursor::adjustCoordinateForDelete
-//
-
-TextEditor::DocPos TextEditor::Cursor::adjustCoordinateForDelete(DocPos position, DocPos deleteStart, DocPos deleteEnd) {
-	if (deleteStart.line == deleteEnd.line) {
-		if (position.line == deleteEnd.line) {
-			position.index -= deleteEnd.index - deleteStart.index;
-		}
-
-	} else {
-		position.line -= deleteEnd.line - deleteStart.line;
-
-		if (position.line == deleteEnd.line) {
-			position.index -= deleteEnd.index;
-		}
-	}
-
-	return position;
+	start = adjustPosForInsert(start, insertStart, insertEnd);
+	end = adjustPosForInsert(end, insertStart, insertEnd);
 }
 
 
@@ -3353,8 +3682,8 @@ TextEditor::DocPos TextEditor::Cursor::adjustCoordinateForDelete(DocPos position
 //
 
 void TextEditor::Cursor::adjustForDelete(DocPos deleteStart, DocPos deleteEnd) {
-	start = adjustCoordinateForDelete(start, deleteStart, deleteEnd);
-	end = adjustCoordinateForDelete(end, deleteStart, deleteEnd);
+	start = adjustPosForDelete(start, deleteStart, deleteEnd);
+	end = adjustPosForDelete(end, deleteStart, deleteEnd);
 }
 
 
@@ -3634,10 +3963,10 @@ TextEditor::DocPos TextEditor::Document::insertText(const Config& config, DocPos
 
 	// process all codepoints
 	while (i < endOfText) {
-		ImWchar character;
-		i = CodePoint::read(i, endOfText, &character);
+		ImWchar codepoint;
+		i = CodePoint::read(i, endOfText, &codepoint);
 
-		if (character == '\n') {
+		if (codepoint == '\n') {
 			// split line
 			insertLine(lineNo + 1);
 			line = begin() + lineNo;
@@ -3651,16 +3980,16 @@ TextEditor::DocPos TextEditor::Document::insertText(const Config& config, DocPos
 			line = nextLine;
 			index = 0;
 
-		} else if (config.insertSpacesOnTabs && character == '\t') {
+		} else if (config.insertSpacesOnTabs && codepoint == '\t') {
 			const auto spaces = getSpacesToTab(config, *line, index);
 
 			for (size_t s = 0; s < spaces; s++) {
 				line->insert(line->begin() + (index++), Glyph(' ', Color::text));
 			}
 
-		} else if (character != '\r') {
+		} else if (codepoint != '\r') {
 			// insert next glyph
-			line->insert(line->begin() + (index++), Glyph(character, Color::text));
+			line->insert(line->begin() + (index++), Glyph(codepoint, Color::text));
 		}
 	}
 
@@ -3752,6 +4081,23 @@ std::string TextEditor::Document::getSectionText(DocPos start, DocPos end) const
 
 
 //
+//	TextEditor::Document::getLineCodePoints
+//
+
+std::vector<ImWchar> TextEditor::Document::getLineCodePoints(size_t lineNo) const {
+	auto& line = at(lineNo);
+	std::vector<ImWchar> result;
+	result.reserve(line.size());
+
+	for (auto& glyph : line) {
+		result.emplace_back(glyph.codepoint);
+	}
+
+	return result;
+}
+
+
+//
 //	TextEditor::Document::getCodePoint
 //
 
@@ -3802,6 +4148,23 @@ void TextEditor::Document::iterateGlyphs(DocPos start, DocPos end, std::function
 
 
 //
+//	TextEditor::Document::getLineColors
+//
+
+std::vector<TextEditor::Color> TextEditor::Document::getLineColors(size_t lineNo) const {
+	auto& line = at(lineNo);
+	std::vector<Color> result;
+	result.reserve(line.size());
+
+	for (auto& glyph : line) {
+		result.emplace_back(glyph.color);
+	}
+
+	return result;
+}
+
+
+//
 //	TextEditor::Document::getColor
 //
 
@@ -3819,16 +4182,45 @@ TextEditor::Color TextEditor::Document::getColor(DocPos location)  const {
 //	TextEditor::Document::getLeft
 //
 
-TextEditor::DocPos TextEditor::Document::getLeft(DocPos from, bool wordMode) const {
-	if (wordMode) {
-		// first move left by one glyph
-		from = getLeft(from);
+TextEditor::DocPos TextEditor::Document::getLeft(DocPos from, bool fast) const {
+	if (fast) {
+		// move to the end of the previous line if we're at the start of a line
+		if (from.index == 0) {
+			from = getLeft(from);
+		}
 
 		// now skip all whitespaces
 		from = findPreviousNonWhiteSpace(from, false);
 
 		// find the start of the current word
-		return findWordStart(from);
+		const auto& line = at(from.line);
+		const auto lineSize = line.size();
+
+		if (from.index == 0 || lineSize == 0) {
+			return from;
+
+		} else {
+			auto index = from.index;
+			const auto firstCharacter = line[index - 1].codepoint;
+
+			if (CodePoint::isWhiteSpace(firstCharacter)) {
+				while (index > 0 && CodePoint::isWhiteSpace(line[index - 1].codepoint)) {
+					index--;
+				}
+
+			} else if (isWord(firstCharacter)) {
+				while (index > 0 && isWord(line[index - 1].codepoint)) {
+					index--;
+				}
+
+			} else {
+				while (index > 0 && !isWord(line[index - 1].codepoint) && !CodePoint::isWhiteSpace(line[index - 1].codepoint)) {
+					index--;
+				}
+			}
+
+			return DocPos(from.line, index);
+		}
 
 	} else {
 		// calculate position of previous glyph (could be on previous line)
@@ -3846,16 +4238,45 @@ TextEditor::DocPos TextEditor::Document::getLeft(DocPos from, bool wordMode) con
 //	TextEditor::Document::getRight
 //
 
-TextEditor::DocPos TextEditor::Document::getRight(DocPos from, bool wordMode) const {
-	if (wordMode) {
-		// first move right by one glyph
-		from = getRight(from);
+TextEditor::DocPos TextEditor::Document::getRight(DocPos from, bool fast) const {
+	if (fast) {
+		// move to the start of the next line if we're at the end of a line
+		if (from.index == at(from.line).size()) {
+			from = getRight(from);
+		}
 
 		// now skip all whitespaces
 		from = findNextNonWhiteSpace(from, false);
 
 		// find the end of the current word
-		return findWordEnd(from);
+		const auto& line = at(from.line);
+		const auto size = line.size();
+		auto index = from.index;
+
+		if (index >= size) {
+			return from;
+
+		} else {
+			const auto firstCharacter = line[index].codepoint;
+
+			if (CodePoint::isWhiteSpace(firstCharacter)) {
+				while (index < size && CodePoint::isWhiteSpace(line[index].codepoint)) {
+					index++;
+				}
+
+			} else if (isWord(firstCharacter)) {
+				while (index < size && isWord(line[index].codepoint)) {
+					index++;
+				}
+
+			} else {
+				while (index < size && !isWord(line[index].codepoint) && !CodePoint::isWhiteSpace(line[index].codepoint)) {
+					index++;
+				}
+			}
+		}
+
+		return DocPos(from.line, index);
 
 	} else {
 		// calculate pos of next glyph (could be on next line)
@@ -3910,7 +4331,7 @@ TextEditor::DocPos TextEditor::Document::getEndOfLine(DocPos from) const {
 //	TextEditor::Document::findWordStart
 //
 
-TextEditor::DocPos TextEditor::Document::findWordStart(DocPos from, bool wordOnly) const {
+TextEditor::DocPos TextEditor::Document::findWordStart(DocPos from) const {
 	const auto& line = at(from.line);
 	const auto lineSize = line.size();
 
@@ -3919,22 +4340,9 @@ TextEditor::DocPos TextEditor::Document::findWordStart(DocPos from, bool wordOnl
 
 	} else {
 		auto index = from.index;
-		const auto firstCharacter = line[index - 1].codepoint;
 
-		if (!wordOnly && CodePoint::isWhiteSpace(firstCharacter)) {
-			while (index > 0 && CodePoint::isWhiteSpace(line[index - 1].codepoint)) {
-				index--;
-			}
-
-		} else if (CodePoint::isWord(firstCharacter)) {
-			while (index > 0 && CodePoint::isWord(line[index - 1].codepoint)) {
-				index--;
-			}
-
-		} else {
-			while (!wordOnly && index > 0 && !CodePoint::isWord(line[index - 1].codepoint) && !CodePoint::isWhiteSpace(line[index - 1].codepoint)) {
-				index--;
-			}
+		while (index > 0 && isWord(line[index - 1].codepoint)) {
+			index--;
 		}
 
 		return DocPos(from.line, index);
@@ -3946,7 +4354,7 @@ TextEditor::DocPos TextEditor::Document::findWordStart(DocPos from, bool wordOnl
 //	TextEditor::Document::findWordEnd
 //
 
-TextEditor::DocPos TextEditor::Document::findWordEnd(DocPos from, bool wordOnly) const {
+TextEditor::DocPos TextEditor::Document::findWordEnd(DocPos from) const {
 	const auto& line = at(from.line);
 	const auto size = line.size();
 	auto index = from.index;
@@ -3955,22 +4363,8 @@ TextEditor::DocPos TextEditor::Document::findWordEnd(DocPos from, bool wordOnly)
 		return from;
 
 	} else {
-		const auto firstCharacter = line[index].codepoint;
-
-		if (!wordOnly && CodePoint::isWhiteSpace(firstCharacter)) {
-			while (index < size && CodePoint::isWhiteSpace(line[index].codepoint)) {
-				index++;
-			}
-
-		} else if (CodePoint::isWord(firstCharacter)) {
-			while (index < size && CodePoint::isWord(line[index].codepoint)) {
-				index++;
-			}
-
-		} else {
-			while (!wordOnly && index < size && !CodePoint::isWord(line[index].codepoint) && !CodePoint::isWhiteSpace(line[index].codepoint)) {
-				index++;
-			}
+		while (index < size && isWord(line[index].codepoint)) {
+			index++;
 		}
 	}
 
@@ -3989,9 +4383,9 @@ bool TextEditor::Document::findText(DocPos from, const std::string_view& text, b
 	auto i = text.begin();
 
 	while (i < endOfText) {
-		ImWchar character;
-		i = CodePoint::read(i, endOfText, &character);
-		search.emplace_back(caseSensitive ? character : CodePoint::toLower(character));
+		ImWchar codepoint;
+		i = CodePoint::read(i, endOfText, &codepoint);
+		search.emplace_back(caseSensitive ? codepoint : CodePoint::toLower(codepoint));
 	}
 
 	// search document
@@ -4105,17 +4499,6 @@ void TextEditor::Document::iterateUserData(std::function<void(size_t line, void*
 
 
 //
-//	isIdentifier
-//
-
-static inline bool isIdentifier(TextEditor::Color color) {
-	return
-		color == TextEditor::Color::identifier ||
-		color == TextEditor::Color::knownIdentifier;
-}
-
-
-//
 //	TextEditor::Document::iterateIdentifiers
 //
 
@@ -4126,10 +4509,10 @@ void TextEditor::Document::iterateIdentifiers(std::function<void(const std::stri
 		char utf8[4];
 
 		while (p < end) {
-			if (isIdentifier(p->color)) {
+			if (p->color == TextEditor::Color::identifier) {
 				std::string identifier;
 
-				while (p < end && isIdentifier(p->color)) {
+				while (p < end && p->color== TextEditor::Color::identifier) {
 					identifier.append(std::string_view(utf8, CodePoint::write(utf8, p->codepoint)));
 					p++;
 				}
@@ -4145,10 +4528,19 @@ void TextEditor::Document::iterateIdentifiers(std::function<void(const std::stri
 
 
 //
+//	TextEditor::Document::isWord
+//
+
+bool TextEditor::Document::isWord(ImWchar codepoint) const {
+	return wordCodePointValidator ? wordCodePointValidator(codepoint) : TextEditor::CodePoint::isWord(codepoint);
+}
+
+
+//
 //	TextEditor::Document::isWordStart
 //
 
-bool TextEditor::Document::isWordStart(DocPos pos, bool wordOnly) const {
+bool TextEditor::Document::isWordStart(DocPos pos) const {
 	const auto& line = at(pos.line);
 
 	if (isEndOfLine(pos)) {
@@ -4159,25 +4551,13 @@ bool TextEditor::Document::isWordStart(DocPos pos, bool wordOnly) const {
 			return false;
 
 		} else {
-			return !wordOnly || CodePoint::isWord(line[0].codepoint);
+			return isWord(line[0].codepoint);
 		}
 
 	} else {
 		const auto glyph1 = line[pos.index - 1].codepoint;
 		const auto glyph2 = line[pos.index].codepoint;
-
-		if (wordOnly) {
-			return !CodePoint::isWord(glyph1) && CodePoint::isWord(glyph2);
-
-		} else if (CodePoint::isWord(glyph2)) {
-			return !CodePoint::isWord(glyph1);
-
-		} else if (CodePoint::isWhiteSpace(glyph2)) {
-			return !CodePoint::isWhiteSpace(glyph1);
-
-		} else {
-			return CodePoint::isWord(glyph1) || CodePoint::isWhiteSpace(glyph1);
-		}
+		return !isWord(glyph1) && isWord(glyph2);
 	}
 }
 
@@ -4186,7 +4566,7 @@ bool TextEditor::Document::isWordStart(DocPos pos, bool wordOnly) const {
 //	TextEditor::Document::isWordEnd
 //
 
-bool TextEditor::Document::isWordEnd(DocPos pos, bool wordOnly) const {
+bool TextEditor::Document::isWordEnd(DocPos pos) const {
 	const auto& line = at(pos.line);
 
 	if (isStartOfLine(pos)) {
@@ -4197,25 +4577,13 @@ bool TextEditor::Document::isWordEnd(DocPos pos, bool wordOnly) const {
 			return false;
 
 		} else {
-			return !wordOnly || CodePoint::isWord(line[line.size() - 1].codepoint);
+			return isWord(line[line.size() - 1].codepoint);
 		}
 
 	} else {
 		const auto glyph1 = line[pos.index - 1].codepoint;
 		const auto glyph2 = line[pos.index].codepoint;
-
-		if (wordOnly) {
-			return CodePoint::isWord(glyph1) && !CodePoint::isWord(glyph2);
-
-		} else if (CodePoint::isWord(glyph1)) {
-			return !CodePoint::isWord(glyph2);
-
-		} else if (CodePoint::isWhiteSpace(glyph1)) {
-			return !CodePoint::isWhiteSpace(glyph2);
-
-		} else {
-			return CodePoint::isWord(glyph2) || CodePoint::isWhiteSpace(glyph2);
-		}
+		return isWord(glyph1) && !isWord(glyph2);
 	}
 }
 
@@ -4224,12 +4592,12 @@ bool TextEditor::Document::isWordEnd(DocPos pos, bool wordOnly) const {
 //	TextEditor::Document::isWholeWord
 //
 
-bool TextEditor::Document::isWholeWord(DocPos start, DocPos end, bool wordOnly) const {
+bool TextEditor::Document::isWholeWord(DocPos start, DocPos end) const {
 	if (end <= start || start.line != end.line) {
 		return false;
 
 	} else {
-		return isWordStart(start, wordOnly) && isWordEnd(end, wordOnly);
+		return isWordStart(start) && isWordEnd(end);
 	}
 }
 
@@ -4238,18 +4606,120 @@ bool TextEditor::Document::isWholeWord(DocPos start, DocPos end, bool wordOnly) 
 //	TextEditor::Document::getWholeWord
 //
 
-TextEditor::DocSelection TextEditor::Document::getWholeWord(DocPos pos, bool wordOnly) const {
-	if (wordOnly && !isStartOfLine(pos) && !isEndOfLine(pos) && !CodePoint::isWord(at(pos.line)[pos.index].codepoint)) {
-		return DocSelection(pos, pos);
-
-	} else if (isWordStart(pos, wordOnly)) {
-		return DocSelection(pos, findWordEnd(pos, wordOnly));
-
-	} else if (isWordEnd(pos, wordOnly)) {
-		return DocSelection(findWordStart(pos, wordOnly), pos);
+TextEditor::DocSelection TextEditor::Document::getWholeWord(DocPos pos) const {
+	if (!isEndOfLine(pos) && isWord(at(pos.line)[pos.index].codepoint)) {
+		return DocSelection(findWordStart(pos), findWordEnd(pos));
 
 	} else {
-		return DocSelection(findWordStart(pos, wordOnly), findWordEnd(pos, wordOnly));
+		return DocSelection(pos, pos);
+	}
+}
+
+
+//
+//	TextEditor::Document::getGlyphRangeByCategory
+//
+
+TextEditor::DocSelection TextEditor::Document::getGlyphRangeByCategory(DocPos pos) const {
+	if (isEndOfLine(pos)) {
+		return DocSelection(pos, pos);
+	}
+
+	const auto& line = at(pos.line);
+	const auto codepoint = line[pos.index].codepoint;
+
+	if (isWord(codepoint)) {
+		return DocSelection(findWordStart(pos), findWordEnd(pos));
+
+	} else if (CodePoint::isWhiteSpace(codepoint)) {
+		const auto size = line.size();
+		DocPos start = pos;
+		DocPos end = pos;
+
+		while (start.index > 0 && CodePoint::isWhiteSpace(line[start.index - 1].codepoint)) {
+			start.index--;
+		}
+
+		while (end.index < size && CodePoint::isWhiteSpace(line[end.index].codepoint)) {
+			end.index++;
+		}
+
+		return DocSelection(start, end);
+
+	} else {
+		const auto size = line.size();
+		DocPos start = pos;
+		DocPos end = pos;
+
+		while (start.index > 0 && !isWord(line[start.index - 1].codepoint) && !CodePoint::isWhiteSpace(line[start.index - 1].codepoint)) {
+			start.index--;
+		}
+
+		while (end.index < size && !isWord(line[end.index].codepoint) && !CodePoint::isWhiteSpace(line[end.index].codepoint)) {
+			end.index++;
+		}
+
+		return DocSelection(start, end);
+	}
+}
+
+
+//
+//	TextEditor::Document::getTextByLanguageToken
+//
+
+std::string TextEditor::Document::getTextByLanguageToken(DocPos pos, Color color) const {
+	const auto& line = at(pos.line);
+
+	if (!isEndOfLine(pos) && line[pos.index].color == color) {
+		const auto size = line.size();
+		DocPos start = pos;
+		DocPos end = pos;
+
+		while (start.index > 0 && line[start.index - 1].color == color) {
+			start.index--;
+		}
+
+		while (end.index < size && line[end.index].color == color) {
+			end.index++;
+		}
+
+		return getSectionText(start, end);
+
+	} else {
+		return std::string();
+	}
+}
+
+
+//
+//	TextEditor::Document::getQualifiedIdentifier
+//
+
+std::string TextEditor::Document::getQualifiedIdentifier(DocPos pos) const {
+	const auto isQualifiedIdentifier = [](Color color) {
+		return color == Color::identifier || color == Color::qualifiedSeparator;
+	};
+
+	const auto& line = at(pos.line);
+
+	if (!isEndOfLine(pos) && isQualifiedIdentifier(line[pos.index].color)) {
+		const auto size = line.size();
+		DocPos start = pos;
+		DocPos end = pos;
+
+		while (start.index > 0 && isQualifiedIdentifier(line[start.index - 1].color)) {
+			start.index--;
+		}
+
+		while (end.index < size && isQualifiedIdentifier(line[end.index].color)) {
+			end.index++;
+		}
+
+		return getSectionText(start, end);
+
+	} else {
+		return std::string();
 	}
 }
 
@@ -4266,9 +4736,10 @@ TextEditor::DocPos TextEditor::Document::findPreviousNonWhiteSpace(DocPos from, 
 		auto index = from.index;
 
 		while (!done && index > 0) {
-			index--;
+			if (CodePoint::isWhiteSpace(line[index - 1].codepoint)) {
+				index--;
 
-			if (!CodePoint::isWhiteSpace(line[index].codepoint)) {
+			} else {
 				from.index = index;
 				done = true;
 			}
@@ -4449,10 +4920,12 @@ void TextEditor::Document::updateIndents(const Config& config, size_t start, siz
 		bool done = false;
 
 		for (size_t j = 0; j < line.size() && !done; j++) {
-			if (line[j].codepoint == ' ') {
+			const auto codepoint = line[j].codepoint;
+
+			if (codepoint == ' ') {
 				line.indent++;
 
-			} else if (line[j].codepoint == '\t') {
+			} else if (codepoint == '\t') {
 				line.indent += config.tabSize - (line.indent % config.tabSize);
 
 			} else {
@@ -4486,6 +4959,7 @@ void TextEditor::Transactions::reset() {
 	clear();
 	undoIndex = 0;
 	version = 0;
+	aggregating = false;
 }
 
 
@@ -4500,7 +4974,7 @@ void TextEditor::Transactions::add(std::shared_ptr<Transaction> transaction) {
 	version++;
 
 	if (callback) {
-		std::vector<Change> changes;
+		Changes changes;
 
 		for (const auto& action : *transaction) {
 			auto& change = changes.emplace_back();
@@ -4535,7 +5009,7 @@ void TextEditor::Transactions::undo(const Config& config, Document& document, Cu
 	version++;
 
 	if (callback) {
-		std::vector<Change> changes;
+		Changes changes;
 
 		for (const auto& action : *transaction) {
 			auto& change = changes.emplace_back();
@@ -4570,7 +5044,7 @@ void TextEditor::Transactions::redo(const Config& config, Document& document, Cu
 	version++;
 
 	if (callback) {
-		std::vector<Change> changes;
+		Changes changes;
 
 		for (const auto& action : *transaction) {
 			auto& change = changes.emplace_back();
@@ -4582,6 +5056,55 @@ void TextEditor::Transactions::redo(const Config& config, Document& document, Cu
 
 		callback(changes);
 	}
+}
+
+
+//
+//	TextEditor::Transactions::startAggregation
+//
+
+void TextEditor::Transactions::startAggregation(const Cursors& cursors) {
+	if (!aggregating) {
+		aggregationIndex = undoIndex;
+		aggregationBefore = cursors;
+		aggregating = true;
+	}
+}
+
+
+//
+//	TextEditor::Transactions::endAggregation
+//
+
+void TextEditor::Transactions::endAggregation() {
+	if (aggregating) {
+		if (undoIndex > aggregationIndex) {
+			Transaction transaction;
+			transaction.setBeforeState(aggregationBefore);
+			transaction.setAfterState(at(undoIndex - 1)->getAfterState());
+
+			for (size_t i = aggregationIndex; i < undoIndex; i++) {
+				for (auto& action : *at(i)) {
+					transaction.push_back(action);
+				}
+			}
+
+			*at(aggregationIndex) = transaction;
+			undoIndex = aggregationIndex + 1;
+			resize(undoIndex);
+		}
+
+		aggregating = false;
+	}
+}
+
+
+//
+//	TextEditor::Transactions::cancelAggregation
+//
+
+void TextEditor::Transactions::cancelAggregation() {
+	aggregating = false;
 }
 
 
@@ -4626,7 +5149,7 @@ TextEditor::LineState TextEditor::Colorizer::updateLine(Line& line) {
 	while (glyph < end) {
 		// start parsing glyphs
 		const auto start = glyph;
-		const Iterator tokenStart(&*glyph);
+		const Iterator tokenStart(&*glyph, line.data());
 
 		if (state == LineState::inText) {
 			// special handling for preprocessor lines
@@ -4663,7 +5186,7 @@ TextEditor::LineState TextEditor::Colorizer::updateLine(Line& line) {
 			}
 
 			if (glyph == start) {
-				// mark whitespace characters
+				// mark whitespaces
 				if (CodePoint::isWhiteSpace(glyph->codepoint)) {
 					(glyph++)->color = Color::whitespace;
 
@@ -4749,7 +5272,7 @@ TextEditor::LineState TextEditor::Colorizer::updateLine(Line& line) {
 						color = Color::declaration;
 
 					} else if (language->identifiers.find(identifier) != language->identifiers.end()) {
-						color = Color::knownIdentifier;
+						color = Color::identifier;
 					}
 
 					// colorize identifier and move on
@@ -4762,12 +5285,18 @@ TextEditor::LineState TextEditor::Colorizer::updateLine(Line& line) {
 					setColor(glyph, glyph + size, Color::number);
 					glyph += size;
 
+				// do we have a qualified separator
+				} else if (language->getQualifiedSeparator && (tokenEnd = language->getQualifiedSeparator(tokenStart, lineEnd)) != tokenStart) {
+					const auto size = tokenEnd - tokenStart;
+					setColor(glyph, glyph + size, Color::qualifiedSeparator);
+					glyph += size;
+
 				// is this punctuation
 				} else if (language->isPunctuation && language->isPunctuation(glyph->codepoint)) {
 					(glyph++)->color = Color::punctuation;
 
 				} else {
-					// I guess we don't know what this character is
+					// I guess we don't know what this codepoint is
 					(glyph++)->color = Color::text;
 				}
 			}
@@ -4779,7 +5308,23 @@ TextEditor::LineState TextEditor::Colorizer::updateLine(Line& line) {
 			if (size && matches(glyph, end, language->commentEnd)) {
 				setColor(glyph, glyph + size, Color::comment);
 				glyph += size;
-				state = LineState::inText;
+
+				// nested comments are closed one level at a time
+				if (language->nestedComments && state != LineState::inComment) {
+					state = static_cast<LineState>(static_cast<int>(state) - 1);
+
+				} else {
+					state = LineState::inText;
+				}
+
+			} else if (language->nestedComments && matches(glyph, end, language->commentStart)) {
+				size = language->commentStart.size();
+				setColor(glyph, glyph + size, Color::comment);
+				glyph += size;
+
+				if (state != LineState::inCommentLevel7) {
+					state = static_cast<LineState>(static_cast<int>(state) + 1);
+				}
 
 			} else if (language->commentLevelEnd) {
 				size_t level;
@@ -4797,7 +5342,7 @@ TextEditor::LineState TextEditor::Colorizer::updateLine(Line& line) {
 				}
 			}
 
-			if (lineStateInComment(state)) {
+			if (glyph == start) {
 				(glyph++)->color = Color::comment;
 			}
 
@@ -5248,7 +5793,12 @@ void TextEditor::renderFindReplace() {
 
 		auto button1Width = ImGui::CalcTextSize(findButtonLabel.c_str()).x + style.ItemSpacing.x * 2.0f;
 		auto button2Width = ImGui::CalcTextSize(findAllButtonLabel.c_str()).x + style.ItemSpacing.x * 2.0f;
-		const auto optionWidth = ImGui::CalcTextSize("Aa").x + style.ItemSpacing.x * 2.0f;
+
+		auto optionWidth = 0.0f;
+		optionWidth = std::max(optionWidth, ImGui::CalcTextSize(findCapsButtonLabel.c_str()).x);
+		optionWidth = std::max(optionWidth, ImGui::CalcTextSize(findWholeWordButtonLabel.c_str()).x);
+		optionWidth = std::max(optionWidth, ImGui::CalcTextSize(findCloseButtonLabel.c_str()).x);
+		optionWidth += style.ItemSpacing.x * 2.0f;
 
 		if (!config.readOnly) {
 			button1Width = std::max(button1Width, ImGui::CalcTextSize(replaceButtonLabel.c_str()).x + style.ItemSpacing.x * 2.0f);
@@ -5289,9 +5839,9 @@ void TextEditor::renderFindReplace() {
 			ImGui::SetKeyboardFocusHere();
 			focusOnFind = false;
 
-		} else if (findCancelledAutocomplete) {
+		} else if (findCancelledAutoComplete) {
 			ImGui::SetKeyboardFocusHere();
-			findCancelledAutocomplete = false;
+			findCancelledAutoComplete = false;
 		}
 
 		if (inputString("###find", &findText, ImGuiInputTextFlags_AutoSelectAll)) {
@@ -5337,19 +5887,19 @@ void TextEditor::renderFindReplace() {
 
 		ImGui::SameLine();
 
-		if (latchButton("Aa", &caseSensitiveFind, ImVec2(optionWidth, 0.0f))) {
+		if (latchButton(findCapsButtonLabel.c_str(), &caseSensitiveFind, ImVec2(optionWidth, 0.0f))) {
 			find();
 		}
 
 		ImGui::SameLine();
 
-		if (latchButton("[]", &wholeWordFind, ImVec2(optionWidth, 0.0f))) {
+		if (latchButton(findWholeWordButtonLabel.c_str(), &wholeWordFind, ImVec2(optionWidth, 0.0f))) {
 			find();
 		}
 
 		ImGui::SameLine();
 
-		if (ImGui::Button("x", ImVec2(optionWidth, 0.0f))) {
+		if (ImGui::Button(findCloseButtonLabel.c_str(), ImVec2(optionWidth, 0.0f))) {
 			closeFindReplace();
 		}
 
@@ -5503,6 +6053,8 @@ void TextEditor::replaceTextInCurrentCursor(const std::string_view& text) {
 	const DocPos newEnd = insertText(transaction, start, text);
 	cursor->update(newEnd, false);
 	cursors.adjustForInsert(cursor, start, newEnd);
+	makeCursorVisible();
+	autocomplete.cancel();
 
 	endTransaction(transaction);
 }
@@ -5516,6 +6068,8 @@ void TextEditor::replaceTextInAllCursors(const std::string_view& text) {
 	const auto transaction = startTransaction();
 	insertTextIntoAllCursors(transaction, text);
 	endTransaction(transaction);
+	makeCursorVisible();
+	autocomplete.cancel();
 }
 
 
@@ -5529,6 +6083,58 @@ void TextEditor::replaceSectionText(const DocPos& start, const DocPos& end, cons
 	const auto newEnd = insertText(transaction, start, text);
 	cursors.clearAdditional();
 	cursors.getMain().update(newEnd, newEnd);
+	makeCursorVisible();
+	autocomplete.cancel();
+	endTransaction(transaction);
+}
+
+
+//
+//	TextEditor::insertSectionText
+//
+
+void TextEditor::insertSectionText(DocPos pos, const std::string_view& text) {
+	const auto transaction = startTransaction();
+	const auto newEnd = insertText(transaction, pos, text);
+	cursors.clearAdditional();
+	cursors.getMain().update(newEnd, newEnd);
+	makeCursorVisible();
+	autocomplete.cancel();
+	endTransaction(transaction);
+}
+
+
+//
+//	TextEditor::applyChanges
+//
+
+void TextEditor::applyChanges(const Changes& changes, std::optional<DocPos> cursorPos) {
+	const auto transaction = startTransaction();
+	DocPos lastCursorPos;
+
+	for (auto& change : changes) {
+		if (change.insert) {
+			lastCursorPos = insertText(transaction, normalizePos(change.start), change.text);
+
+		} else {
+			const auto begin = normalizePos(change.start);
+			const auto end = normalizePos(change.end);
+
+			if (begin < end) {
+				deleteText(transaction, begin, end);
+				lastCursorPos = begin;
+			}
+		}
+	}
+
+	if (!transaction->empty()) {
+		cursors.clearAdditional();
+		const auto newCursorPos = cursorPos ? *cursorPos : lastCursorPos;
+		cursors.getMain().update(newCursorPos, newCursorPos);
+		makeCursorVisible();
+		autocomplete.cancel();
+	}
+
 	endTransaction(transaction);
 }
 
@@ -5549,11 +6155,15 @@ void TextEditor::openFindReplace() {
 		}
 
 	} else {
-		// if cursor is inside a "real" word, use that as the default
-		const auto selection = document.getWholeWord(cursor.getSelectionStart(), true);
+		// if cursor is inside a word, use that as the default
+		const auto pos = cursor.getSelectionStart();
 
-		if (selection.start != selection.end) {
-			findText = document.getSectionText(selection.start, selection.end);
+		if (document.isWord(document.getCodePoint(pos))) {
+			const auto selection = document.getWholeWord(pos);
+
+			if (selection.start != selection.end) {
+				findText = document.getSectionText(selection.start, selection.end);
+			}
 		}
 	}
 
@@ -7816,9 +8426,9 @@ void TextEditor::LineBreak::updateSet(std::unordered_set<ImWchar>& set, std::str
 	auto i = CodePoint::skipBOM(text.begin(), end);
 
 	while (i < end) {
-		ImWchar character;
-		i = CodePoint::read(i, end, &character);
-		set.insert(character);
+		ImWchar codepoint;
+		i = CodePoint::read(i, end, &codepoint);
+		set.insert(codepoint);
 	}
 }
 //	TextEditor::LineFold::update
@@ -8392,6 +9002,23 @@ void TextEditor::TypeSetter::screenPos2DocPos(const Document& document, ImVec2 s
 
 
 //
+//	TextEditor::TypeSetter::normalizeRow
+//
+
+size_t TextEditor::TypeSetter::normalizeRow(size_t row) const {
+	if (totalRows == 0) {
+		return 0;
+
+	} else if (row >= totalRows) {
+		return totalRows - 1;
+
+	} else {
+		return row;
+	}
+}
+
+
+//
 //	TextEditor::TypeSetter::normalizePos
 //
 
@@ -8422,12 +9049,26 @@ bool TextEditor::TypeSetter::isVisPosOverGlyph(VisPos pos) const {
 
 
 //
-//	TextEditor::setAutoCompleteConfig
+//	TextEditor::AutoComplete::setConfig
 //
 
 void TextEditor::AutoComplete::setConfig(const AutoCompleteConfig* config) {
 	if (config) {
 		configuration = *config;
+
+		// decode extra trigger and word codepoints
+		auto decode = [](const std::string_view& text, std::vector<ImWchar>& codepoints) {
+			codepoints.clear();
+
+			for (auto i = text.begin(); i < text.end();) {
+				ImWchar codepoint;
+				i = CodePoint::read(i, text.end(), &codepoint);
+				codepoints.emplace_back(codepoint);
+			}
+		};
+
+		decode(configuration.triggerCodePoints, triggerCodepoints);
+		decode(configuration.extraWordCodePoints, wordCodepoints);
 		configured = true;
 
 	} else {
@@ -8439,27 +9080,11 @@ void TextEditor::AutoComplete::setConfig(const AutoCompleteConfig* config) {
 
 
 //
-//	TextEditor::AutoComplete::startTyping
+//	TextEditor::AutoComplete::startOnShortcut
 //
 
-bool TextEditor::AutoComplete::startTyping(Cursors& cursors) {
-	if (!active && !requestActivation && configured && configuration.triggerOnTyping) {
-		triggeredManually = false;
-		start(cursors);
-		return true;
-
-	} else {
-		return false;
-	}
-}
-
-
-//
-//	TextEditor::AutoComplete::startShortcut
-//
-
-bool TextEditor::AutoComplete::startShortcut(Cursors& cursors) {
-	if (!active && !requestActivation && configured && configuration.triggerOnShortcut) {
+bool TextEditor::AutoComplete::startOnShortcut(Cursors& cursors) {
+	if (configured && !active && !requestActivation && configuration.triggerOnShortcut) {
 		triggeredManually = true;
 		start(cursors);
 		return true;
@@ -8471,11 +9096,60 @@ bool TextEditor::AutoComplete::startShortcut(Cursors& cursors) {
 
 
 //
+//	TextEditor::AutoComplete::startOnCodePoint
+//
+
+bool TextEditor::AutoComplete::startOnCodePoint(Cursors& cursors, ImWchar codepoint) {
+	if (configured && configuration.triggerOnTyping) {
+		const auto trigger = isTriggerCodePoint(codepoint);
+
+		// a pending activation follows typing that continues the search term
+		if (requestActivation) {
+			if (trigger || isWord(codepoint)) {
+				currentLocation = cursors.getMain().getSelectionEnd();
+			}
+
+			return false;
+		}
+
+		// a trigger codepoint that isn't part of the search term ends the active session, so start a new one
+		const auto restart = active && trigger && !isWord(codepoint);
+
+		if ((!active || restart) && (trigger || CodePoint::isWord(codepoint))) {
+			triggeredManually = false;
+			cancel();
+			start(cursors);
+			return true;
+
+		} else {
+			return false;
+		}
+
+	} else {
+		return false;
+	}
+}
+
+
+//
+//	TextEditor::AutoComplete::start
+//
+
+void TextEditor::AutoComplete::start(Cursors& cursors) {
+	// request start of autocomplete mode (can't be done here as the Dear ImGui context might not be right)
+	requestActivation = true;
+	currentLocation = cursors.getMain().getSelectionEnd();
+	activationTime = std::chrono::system_clock::now() + configuration.triggerDelay;
+}
+
+
+//
 //	TextEditor::AutoComplete::cancel
 //
 
 void TextEditor::AutoComplete::cancel() {
-	if (active) {
+	if (active || requestActivation) {
+		requestActivation = false;
 		requestDeactivation = true;
 	}
 }
@@ -8540,15 +9214,20 @@ static bool renderSuggestion(const std::string_view& suggestion, const std::stri
 //
 
 bool TextEditor::AutoComplete::render(Document& document, Cursors& cursors, TypeSetter& typesetter, const Language* language, float textOffset, ImVec2 glyphSize) {
-	// see if we need to activate autocomplete mode
-	if (requestActivation) {
+	// see if we need to activate autocomplete mode (after a previous session is closed)
+	if (requestActivation && !active) {
+		// drop the request if the editor lost focus (e.g. a menu was opened)
+		// or the cursor was moved by anything but typing a search term during the delay
+		if (!ImGui::IsWindowFocused() || cursors.getMain().getSelectionEnd() != currentLocation) {
+			requestActivation = false;
+
 		// apply popup delay
-		if (std::chrono::system_clock::now() > activationTime) {
+		} else if (std::chrono::system_clock::now() > activationTime) {
 			// reset activation flag
 			requestActivation = false;
 
 			// capture locations
-			startLocation = document.findWordStart(currentLocation, true);
+			startLocation = findStart(document, currentLocation);
 
 			// update the autocomplete state
 			updateState(document, language);
@@ -8586,7 +9265,7 @@ bool TextEditor::AutoComplete::render(Document& document, Cursors& cursors, Type
 
 		} else {
 			// see if cursor moved away from current word
-			const auto newStart = document.findWordStart(newLocation, true);
+			const auto newStart = findStart(document, newLocation);
 
 			if (newStart == startLocation) {
 				currentLocation = newLocation;
@@ -8678,7 +9357,12 @@ bool TextEditor::AutoComplete::render(Document& document, Cursors& cursors, Type
 					result = true;
 				}
 
-				// render suggestions
+				// render suggestions (or their labels)
+				const auto& texts = state.labels.size() == items ? state.labels : state.suggestions;
+
+				// highlight the text that will be replaced (the callback could have moved its start)
+				const auto highlightTerm = document.getSectionText(getReplacementStart(), currentLocation);
+
 				for (size_t i = 0; i < items; i++) {
 					// ensure unique ID
 					ImGui::PushID(static_cast<int>(i));
@@ -8690,7 +9374,7 @@ bool TextEditor::AutoComplete::render(Document& document, Cursors& cursors, Type
 						ImGui::SetScrollHereY(0.5f);
 					}
 
-					if (renderSuggestion(state.suggestions[i].c_str(), state.searchTerm, ImGui::GetContentRegionAvail().x, selected)) {
+					if (renderSuggestion(texts[i], highlightTerm, ImGui::GetContentRegionAvail().x, selected)) {
 						// user clicked on a suggestion, use it
 						currentSelection = i;
 						requestDeactivation = true;
@@ -8720,9 +9404,53 @@ bool TextEditor::AutoComplete::render(Document& document, Cursors& cursors, Type
 //	TextEditor::AutoComplete::setSuggestions
 //
 
-void TextEditor::AutoComplete::setSuggestions(const std::vector<std::string>& suggestions) {
+void TextEditor::AutoComplete::setSuggestions(const std::vector<std::string>& suggestions, const std::vector<std::string>& labels) {
 	state.suggestions = suggestions;
+	state.labels = labels;
 	currentSelection = 0;
+}
+
+
+//
+//	TextEditor::AutoComplete::isTriggerCodePoint
+//
+
+bool TextEditor::AutoComplete::isTriggerCodePoint(ImWchar codepoint) const {
+	return std::find(triggerCodepoints.begin(), triggerCodepoints.end(), codepoint) != triggerCodepoints.end();
+}
+
+
+//
+//	TextEditor::AutoComplete::getReplacementStart
+//
+
+TextEditor::DocPos TextEditor::AutoComplete::getReplacementStart() const {
+	// use the replacement start (which could have been changed by the callback) if it is valid
+	const auto start = state.replacementStart;
+
+	if (start.line == currentLocation.line && start.index <= currentLocation.index) {
+		return start;
+
+	} else {
+		return startLocation;
+	}
+}
+
+
+//
+//	TextEditor::AutoComplete::getReplacementEnd
+//
+
+TextEditor::DocPos TextEditor::AutoComplete::getReplacementEnd(const Document& document) const {
+	// use the replacement end (which could have been changed by the callback) if it is valid
+	const auto end = state.replacementEnd;
+
+	if (end.line == currentLocation.line && end.index >= currentLocation.index && end.index <= document[end.line].size()) {
+		return end;
+
+	} else {
+		return findEnd(document, currentLocation);
+	}
 }
 
 
@@ -8738,18 +9466,6 @@ bool TextEditor::AutoComplete::isSpecialKeyPressed() {
 	}
 
 	return false;
-}
-
-
-//
-//	TextEditor::AutoComplete::start
-//
-
-void TextEditor::AutoComplete::start(Cursors& cursors) {
-	// request start of autocomplete mode (can't be done here as the Dear ImGui context might not be right)
-	requestActivation = true;
-	currentLocation = cursors.getMain().getSelectionEnd();
-	activationTime = std::chrono::system_clock::now() + configuration.triggerDelay;
 }
 
 
@@ -8770,7 +9486,7 @@ void TextEditor::AutoComplete::updateState(Document& document, const Language* l
 
 	} else {
 		const auto color = document.getColor(document.getLeft(currentLocation));
-		state.inIdentifier = color == Color::identifier || color == Color::knownIdentifier;
+		state.inIdentifier = color == Color::identifier;
 		state.inNumber = color == Color::number;
 		state.inComment = color == Color::comment;
 		state.inString = color == Color::string;
@@ -8778,6 +9494,8 @@ void TextEditor::AutoComplete::updateState(Document& document, const Language* l
 
 	state.searchTermStart = startLocation;
 	state.searchTermEnd = currentLocation;
+	state.replacementStart = startLocation;
+	state.replacementEnd = findEnd(document, currentLocation);
 
 	state.language = language;
 	state.userData = configuration.userData;
@@ -8789,6 +9507,9 @@ void TextEditor::AutoComplete::updateState(Document& document, const Language* l
 //
 
 void TextEditor::AutoComplete::refreshSuggestions() {
+	// labels only apply to the suggestions from the call that set them
+	state.labels.clear();
+
 	// populate suggestion list through callback (or clear it if there is none)
 	if (configuration.callback) {
 		configuration.callback(state);
@@ -8798,6 +9519,47 @@ void TextEditor::AutoComplete::refreshSuggestions() {
 	}
 
 	currentSelection = 0;
+}
+
+
+//
+//	TextEditor::AutoComplete::isWord
+//
+
+bool TextEditor::AutoComplete::isWord(ImWchar codepoint) const {
+	return CodePoint::isWord(codepoint) || std::find(wordCodepoints.begin(), wordCodepoints.end(), codepoint) != wordCodepoints.end();
+}
+
+
+//
+//	TextEditor::AutoComplete::findStart
+//
+
+TextEditor::DocPos TextEditor::AutoComplete::findStart(const Document& document, DocPos from) const {
+	const auto& line = document[from.line];
+	auto index = from.index;
+
+	while (index > 0 && isWord(line[index - 1].codepoint)) {
+		index--;
+	}
+
+	return DocPos(from.line, index);
+}
+
+
+//
+//	TextEditor::AutoComplete::findEnd
+//
+
+TextEditor::DocPos TextEditor::AutoComplete::findEnd(const Document& document, DocPos from) const {
+	const auto& line = document[from.line];
+	auto index = from.index;
+
+	while (index < line.size() && isWord(line[index].codepoint)) {
+		index++;
+	}
+
+	return DocPos(from.line, index);
 }
 
 
@@ -10200,7 +10962,7 @@ std::string_view::const_iterator TextEditor::CodePoint::read(std::string_view::c
 	// parse a UTF-8 sequence into a unicode codepoint and return updated iterator
 	if (i < end && (uch(*i) & 0x80) == 0) {
 		*codepoint = uch(*i);
-		++i;
+		i++;
 
 	} else if (i + 1 < end && (uch(*i) & 0xE0) == 0xC0) {
 		*codepoint = ((uch(*i) & 0x1f) << 6) | (uch(*(i + 1)) & 0x3f);
@@ -10220,7 +10982,7 @@ std::string_view::const_iterator TextEditor::CodePoint::read(std::string_view::c
 
 	} else {
 		*codepoint = IM_UNICODE_CODEPOINT_INVALID;
-		++i;
+		i++;
 	}
 
 	return i;
@@ -10338,20 +11100,27 @@ bool TextEditor::CodePoint::isNumber(ImWchar codepoint) {
 
 
 //
-//	TextEditor::CodePoint::isXidStart
+//	TextEditor::CodePoint::isWord
 //
 
-bool TextEditor::CodePoint::isXidStart(ImWchar codepoint) {
+bool TextEditor::CodePoint::isWord(ImWchar codepoint) {
 	if (codepoint < 0x7f) {
-		return codepoint == '_' || static_cast<unsigned>((codepoint | 32) - 'a') < 26;
+		return
+			(static_cast<unsigned>((codepoint | 32) - 'a') < 26) ||
+			(static_cast<unsigned>(codepoint - '0') < 10) ||
+			codepoint == '_';
 
 #if defined(IMGUI_USE_WCHAR32)
 	} else if (codepoint >= 0x10000) {
-		return rangeContains(xidStart32, static_cast<ImWchar32>(codepoint));
+		return
+			rangeContains(letters32, static_cast<ImWchar32>(codepoint)) ||
+			rangeContains(numbers32, static_cast<ImWchar32>(codepoint));
 #endif
 
 	} else {
-		return rangeContains(xidStart16, static_cast<ImWchar16>(codepoint));
+		return
+			rangeContains(letters16, static_cast<ImWchar16>(codepoint)) ||
+			rangeContains(numbers16, static_cast<ImWchar16>(codepoint));
 	}
 }
 
@@ -10376,29 +11145,22 @@ bool TextEditor::CodePoint::isWhiteSpace(ImWchar codepoint) {
 
 
 //
-//	TextEditor::CodePoint::isWord
+//	TextEditor::CodePoint::isXidStart
 //
 
-bool TextEditor::CodePoint::isWord(ImWchar codepoint) {
+bool TextEditor::CodePoint::isXidStart(ImWchar codepoint) {
 	if (codepoint < 0x7f) {
 		return
-			(static_cast<unsigned>((codepoint | 32) - 'a') < 26) ||
-			(static_cast<unsigned>(codepoint - '0') < 10) ||
+			static_cast<unsigned>((codepoint | 32) - 'a') < 26 ||
 			codepoint == '_';
 
 #if defined(IMGUI_USE_WCHAR32)
 	} else if (codepoint >= 0x10000) {
-		return
-			rangeContains(letters32, static_cast<ImWchar32>(codepoint)) ||
-			rangeContains(numbers32, static_cast<ImWchar32>(codepoint)) ||
-			codepoint == '_';
+		return rangeContains(xidStart32, static_cast<ImWchar32>(codepoint));
 #endif
 
 	} else {
-		return
-			rangeContains(letters16, static_cast<ImWchar16>(codepoint)) ||
-			rangeContains(numbers16, static_cast<ImWchar16>(codepoint)) ||
-			codepoint == '_';
+		return rangeContains(xidStart16, static_cast<ImWchar16>(codepoint));
 	}
 }
 
@@ -10409,7 +11171,10 @@ bool TextEditor::CodePoint::isWord(ImWchar codepoint) {
 
 bool TextEditor::CodePoint::isXidContinue(ImWchar codepoint) {
 	if (codepoint < 0x7f) {
-		return codepoint == '_' || (static_cast<unsigned>((codepoint | 32) - 'a') < 26) || (static_cast<unsigned>(codepoint - '0') < 10);
+		return
+			(static_cast<unsigned>((codepoint | 32) - 'a') < 26) ||
+			(static_cast<unsigned>(codepoint - '0') < 10) ||
+			codepoint == '_';
 
 #if defined(IMGUI_USE_WCHAR32)
 	} else if (codepoint >= 0x10000) {
@@ -10704,8 +11469,18 @@ const TextEditor::Palette& TextEditor::GetDarkPalette() {
 		IM_COL32(128, 128, 144, 255),	// line number
 		IM_COL32(224, 224, 240, 255),	// current line number
 		IM_COL32(255, 255, 255,   8),	// current line highlight
-		IM_COL32(255, 255, 255,  16)	// current line highlight border
-	}};
+		IM_COL32(255, 255, 255,  16),	// current line highlight border
+
+		IM_COL32(255,  64,  64, 255),	// custom color 1
+		IM_COL32(255, 144,   0, 255),	// custom color 2
+		IM_COL32(255, 255,  32, 255),	// custom color 3
+		IM_COL32(  0, 255,   0, 255),	// custom color 4
+		IM_COL32( 88, 255, 208, 255),	// custom color 5
+		IM_COL32( 64, 240, 255, 255),	// custom color 6
+		IM_COL32(112, 112, 255, 255),	// custom color 7
+		IM_COL32(160, 150, 255, 255),	// custom color 8
+		IM_COL32(255, 160, 255, 255)	// custom color 9
+}};
 
 	return palette;
 }
@@ -10735,7 +11510,17 @@ const TextEditor::Palette& TextEditor::GetLightPalette() {
 		IM_COL32(  0,  80,  80, 255),	// line number
 		IM_COL32(  0,   0,   0, 255),	// current line number
 		IM_COL32(  0,   0,   0,   8),	// current line highlight
-		IM_COL32(  0,   0,   0,  16)	// current line highlight border
+		IM_COL32(  0,   0,   0,  16),	// current line highlight border
+
+		IM_COL32(255,  64,  64, 255),	// custom color 1
+		IM_COL32(255, 144,   0, 255),	// custom color 2
+		IM_COL32(224, 224,   0, 255),	// custom color 3
+		IM_COL32(  0, 192,   0, 255),	// custom color 4
+		IM_COL32( 72, 248, 200, 255),	// custom color 5
+		IM_COL32(  0, 216, 248, 255),	// custom color 6
+		IM_COL32( 32,  32, 255, 255),	// custom color 7
+		IM_COL32(152, 128, 255, 255),	// custom color 8
+		IM_COL32(255, 144, 255, 255)	// custom color 9
 	}};
 
 	return palette;
@@ -10745,3501 +11530,89 @@ TextEditor::Palette TextEditor::defaultPalette = TextEditor::GetDarkPalette();
 
 
 //
-//	getCStyleIdentifier
+//	Include language definitions
 //
 
-static TextEditor::Iterator getCStyleIdentifier(TextEditor::Iterator start, TextEditor::Iterator end) {
-	if (start < end && TextEditor::CodePoint::isXidStart(*start)) {
-		++start;
+#include "TextEditorLanguages.h"
 
-		while (start < end && TextEditor::CodePoint::isXidContinue(*start)) {
-			++start;
-		}
+
+//
+//	TextEditor::SetLanguage
+//
+
+void TextEditor::SetLanguage(const Language* language) {
+	config.language = language;
+	document.setWordCodePointValidator(language ? language->isWord : nullptr);
+
+	if (languageChangedCallback) {
+		languageChangedCallback();
 	}
-
-	return start;
 }
 
 
 //
-//	getCStyleNumber
+//	TextEditor::RegisterLanguage
 //
 
-static TextEditor::Iterator getCStyleNumber(TextEditor::Iterator start, TextEditor::Iterator end) {
-	TextEditor::Iterator i = start;
-	TextEditor::Iterator marker;
+void TextEditor::RegisterLanguage(const std::string name, std::function<const Language*()> creator, const std::vector<std::string> extensions) {
+	builtinLanguages.emplace_back(name);
+	builtinLanguagesIndex.emplace(name);
+	std::sort(builtinLanguages.begin(), builtinLanguages.end());
+	builtinLanguageCreators[name] = creator;
 
-
-{
-	ImWchar yych;
-	unsigned int yyaccept = 0;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '.': goto yy3;
-		case '0': goto yy4;
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy6;
-		default:
-			if (i >= end) goto yy82;
-			goto yy1;
+	for (auto& extension : extensions) {
+		builtinLanguageExtensions[extension] = creator;
 	}
-yy1:
-	++i;
-yy2:
-	{ return start; }
-yy3:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy8;
-		default: goto yy2;
-	}
-yy4:
-	yyaccept = 0;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 0x00: goto yy5;
-		case 'B':
-		case 'b': goto yy16;
-		case 'X':
-		case 'x': goto yy20;
-		default: goto yy13;
-	}
-yy5:
-	{ return i; }
-yy6:
-	yyaccept = 1;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '.': goto yy10;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy6;
-		case 'E':
-		case 'e': goto yy17;
-		case 'L': goto yy22;
-		case 'U':
-		case 'u': goto yy23;
-		case 'l': goto yy24;
-		default: goto yy7;
-	}
-yy7:
-	{ return i; }
-yy8:
-	yyaccept = 2;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy8;
-		case 'E':
-		case 'e': goto yy25;
-		case 'F':
-		case 'L':
-		case 'f':
-		case 'l': goto yy26;
-		default: goto yy9;
-	}
-yy9:
-	{ return i; }
-yy10:
-	yyaccept = 3;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy8;
-		case 'E':
-		case 'e': goto yy27;
-		case 'F':
-		case 'L':
-		case 'f':
-		case 'l': goto yy28;
-		default: goto yy11;
-	}
-yy11:
-	{ return i; }
-yy12:
-	yyaccept = 0;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-yy13:
-	switch (yych) {
-		case '.': goto yy10;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7': goto yy12;
-		case '8':
-		case '9': goto yy14;
-		case 'E':
-		case 'e': goto yy17;
-		case 'L': goto yy18;
-		case 'U':
-		case 'u': goto yy19;
-		case 'l': goto yy21;
-		default: goto yy5;
-	}
-yy14:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '.': goto yy10;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy14;
-		case 'E':
-		case 'e': goto yy17;
-		default: goto yy15;
-	}
-yy15:
-	i = marker;
-	switch (yyaccept) {
-		case 0: goto yy5;
-		case 1: goto yy7;
-		case 2: goto yy9;
-		case 3: goto yy11;
-		default: goto yy40;
-	}
-yy16:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1': goto yy29;
-		default: goto yy15;
-	}
-yy17:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '+':
-		case '-': goto yy31;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy32;
-		default: goto yy15;
-	}
-yy18:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy34;
-		case 'U':
-		case 'u': goto yy35;
-		default: goto yy5;
-	}
-yy19:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy36;
-		case 'l': goto yy37;
-		default: goto yy5;
-	}
-yy20:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '.': goto yy38;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case 'A':
-		case 'B':
-		case 'C':
-		case 'D':
-		case 'E':
-		case 'F':
-		case 'a':
-		case 'b':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f': goto yy39;
-		default: goto yy15;
-	}
-yy21:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy35;
-		case 'l': goto yy34;
-		default: goto yy5;
-	}
-yy22:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy41;
-		case 'U':
-		case 'u': goto yy42;
-		default: goto yy7;
-	}
-yy23:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy43;
-		case 'l': goto yy44;
-		default: goto yy7;
-	}
-yy24:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy42;
-		case 'l': goto yy41;
-		default: goto yy7;
-	}
-yy25:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '+':
-		case '-': goto yy45;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy46;
-		default: goto yy15;
-	}
-yy26:
-	++i;
-	goto yy9;
-yy27:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '+':
-		case '-': goto yy47;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy48;
-		default: goto yy15;
-	}
-yy28:
-	++i;
-	goto yy11;
-yy29:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1': goto yy29;
-		case 'L': goto yy49;
-		case 'U':
-		case 'u': goto yy50;
-		case 'l': goto yy51;
-		default: goto yy30;
-	}
-yy30:
-	{ return i; }
-yy31:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy32;
-		default: goto yy15;
-	}
-yy32:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy32;
-		case 'F':
-		case 'L':
-		case 'f':
-		case 'l': goto yy52;
-		default: goto yy33;
-	}
-yy33:
-	{ return i; }
-yy34:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy35;
-		default: goto yy5;
-	}
-yy35:
-	++i;
-	goto yy5;
-yy36:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy35;
-		default: goto yy5;
-	}
-yy37:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'l': goto yy35;
-		default: goto yy5;
-	}
-yy38:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 0x00:
-		case 'P':
-		case 'p': goto yy15;
-		default: goto yy54;
-	}
-yy39:
-	yyaccept = 4;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '.': goto yy55;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case 'A':
-		case 'B':
-		case 'C':
-		case 'D':
-		case 'E':
-		case 'F':
-		case 'a':
-		case 'b':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f': goto yy39;
-		case 'L': goto yy56;
-		case 'P':
-		case 'p': goto yy57;
-		case 'U':
-		case 'u': goto yy58;
-		case 'l': goto yy59;
-		default: goto yy40;
-	}
-yy40:
-	{ return i; }
-yy41:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy42;
-		default: goto yy7;
-	}
-yy42:
-	++i;
-	goto yy7;
-yy43:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy42;
-		default: goto yy7;
-	}
-yy44:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'l': goto yy42;
-		default: goto yy7;
-	}
-yy45:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy46;
-		default: goto yy15;
-	}
-yy46:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy46;
-		case 'F':
-		case 'L':
-		case 'f':
-		case 'l': goto yy26;
-		default: goto yy9;
-	}
-yy47:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy48;
-		default: goto yy15;
-	}
-yy48:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy48;
-		case 'F':
-		case 'L':
-		case 'f':
-		case 'l': goto yy28;
-		default: goto yy11;
-	}
-yy49:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy60;
-		case 'U':
-		case 'u': goto yy61;
-		default: goto yy30;
-	}
-yy50:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy62;
-		case 'l': goto yy63;
-		default: goto yy30;
-	}
-yy51:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy61;
-		case 'l': goto yy60;
-		default: goto yy30;
-	}
-yy52:
-	++i;
-	goto yy33;
-yy53:
-	++i;
-	yych = i < end ? *i : 0;
-yy54:
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case 'A':
-		case 'B':
-		case 'C':
-		case 'D':
-		case 'E':
-		case 'F':
-		case 'a':
-		case 'b':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f': goto yy53;
-		case 'P':
-		case 'p': goto yy64;
-		default: goto yy15;
-	}
-yy55:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 0x00: goto yy15;
-		case 'P':
-		case 'p': goto yy65;
-		default: goto yy54;
-	}
-yy56:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy66;
-		case 'U':
-		case 'u': goto yy67;
-		default: goto yy40;
-	}
-yy57:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '+':
-		case '-': goto yy68;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy69;
-		default: goto yy15;
-	}
-yy58:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy71;
-		case 'l': goto yy72;
-		default: goto yy40;
-	}
-yy59:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy67;
-		case 'l': goto yy66;
-		default: goto yy40;
-	}
-yy60:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy61;
-		default: goto yy30;
-	}
-yy61:
-	++i;
-	goto yy30;
-yy62:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy61;
-		default: goto yy30;
-	}
-yy63:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'l': goto yy61;
-		default: goto yy30;
-	}
-yy64:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '+':
-		case '-': goto yy73;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy74;
-		default: goto yy15;
-	}
-yy65:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '+':
-		case '-': goto yy76;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy77;
-		default: goto yy15;
-	}
-yy66:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy67;
-		default: goto yy40;
-	}
-yy67:
-	++i;
-	goto yy40;
-yy68:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy69;
-		default: goto yy15;
-	}
-yy69:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy69;
-		case 'F':
-		case 'L':
-		case 'f':
-		case 'l': goto yy79;
-		default: goto yy70;
-	}
-yy70:
-	{ return i; }
-yy71:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy67;
-		default: goto yy40;
-	}
-yy72:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'l': goto yy67;
-		default: goto yy40;
-	}
-yy73:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy74;
-		default: goto yy15;
-	}
-yy74:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy74;
-		case 'F':
-		case 'L':
-		case 'f':
-		case 'l': goto yy80;
-		default: goto yy75;
-	}
-yy75:
-	{ return i; }
-yy76:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy77;
-		default: goto yy15;
-	}
-yy77:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy77;
-		case 'F':
-		case 'L':
-		case 'f':
-		case 'l': goto yy81;
-		default: goto yy78;
-	}
-yy78:
-	{ return i; }
-yy79:
-	++i;
-	goto yy70;
-yy80:
-	++i;
-	goto yy75;
-yy81:
-	++i;
-	goto yy78;
-yy82:
-	{ return start; }
-}
-
 }
 
 
 //
-//	isCStylePunctuation
+//	TextEditor::LookupLanguage
 //
 
-static bool isCStylePunctuation(ImWchar character) {
-	static const bool punctuation[128] = {
-		false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-		false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-		false,  true, false, false, false,  true,  true, false,  true,  true,  true,  true,  true,  true,  true,  true,
-		false, false, false, false, false, false, false, false, false, false,  true,  true,  true,  true,  true,  true,
-		false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-		false, false, false, false, false, false, false, false, false, false, false,  true, false,  true,  true, false,
-		false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-		false, false, false, false, false, false, false, false, false, false, false,  true,  true,  true,  true, false,
-	};
+const TextEditor::Language* TextEditor::LookupLanguage(const std::string& name) {
+	if (!languagesRegistered) {
+		TextEditorLanguages::registerLanguages();
+		languagesRegistered = true;
+	}
 
-	return character < 127 ? punctuation[character] : false;
+	if (builtinLanguagesIndex.find(name) == builtinLanguagesIndex.end()) {
+		return nullptr;
+
+	} else {
+		return builtinLanguageCreators[name]();
+	}
 }
 
 
 //
-//	TextEditor::Language::C
+//	TextEditor::LookupLanguageByExtension
 //
 
-const TextEditor::Language* TextEditor::Language::C() {
-	static bool initialized = false;
-	static TextEditor::Language language;
-
-	if (!initialized) {
-		language.name = "C";
-		language.preprocess = '#';
-		language.singleLineComment = "//";
-		language.commentStart = "/*";
-		language.commentEnd = "*/";
-		language.hasSingleQuotedStrings = true;
-		language.hasDoubleQuotedStrings = true;
-		language.stringEscape = '\\';
-
-		static const char* const keywords[] = {
-			"break", "case", "continue", "default", "do", "else", "for", "goto", "if", "return", "sizeof",
-			"switch", "while", "_Alignas", "_Alignof", "_Atomic", "_Bool", "_Complex", "_Generic",
-			"_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local"
-		};
-
-		static const char* const declarations[] = {
-			"auto", "char", "const", "double", "enum", "extern", "float", "inline", "int", "long", "register",
-			"restrict", "short", "signed", "static", "struct", "typedef", "union", "unsigned", "void", "volatile"
-		};
-
-		for (auto& keyword : keywords) { language.keywords.insert(keyword); }
-		for (auto& declaration : declarations) { language.declarations.insert(declaration); }
-
-		language.isPunctuation = isCStylePunctuation;
-		language.getIdentifier = getCStyleIdentifier;
-		language.getNumber = getCStyleNumber;
-		initialized = true;
+const TextEditor::Language* TextEditor::LookupLanguageByExtension(const std::string& extension) {
+	if (!languagesRegistered) {
+		TextEditorLanguages::registerLanguages();
+		languagesRegistered = true;
 	}
 
-	return &language;
+	if (builtinLanguageExtensions.find(extension) == builtinLanguageExtensions.end()) {
+		return nullptr;
+
+	} else {
+		return builtinLanguageExtensions[extension]();
+	}
 }
 
 
 //
-//	TextEditor::Language::Cpp
+//	TextEditor::GetRegisteredLanguages
 //
 
-const TextEditor::Language* TextEditor::Language::Cpp() {
-	static bool initialized = false;
-	static TextEditor::Language language;
-
-	if (!initialized) {
-		language.name = "C++";
-		language.preprocess = '#';
-		language.singleLineComment = "//";
-		language.commentStart = "/*";
-		language.commentEnd = "*/";
-		language.hasSingleQuotedStrings = true;
-		language.hasDoubleQuotedStrings = true;
-		language.stringEscape = '\\';
-
-		static const char* const keywords[] = {
-			"alignas", "alignof", "and", "and_eq", "asm", "atomic_cancel", "atomic_commit", "atomic_noexcept",
-			"bitand", "bitor", "break", "case", "catch", "compl", "const_cast", "continue", "default", "delete",
-			"do", "dynamic_cast", "else", "explicit", "export", "extern", "false", "for", "goto", "if", "import",
-			"new", "noexcept", "not", "not_eq", "nullptr", "operator", "or", "or_eq", "reinterpret_cast", "requires",
-			"return", "sizeof", "static_assert", "static_cast", "switch", "synchronized", "this", "thread_local",
-			"throw", "true", "try", "while", "xor", "xor_eq"
-		};
-
-		static const char* const declarations[] = {
-			"auto", "bool", "char", "char8_t", "char16_t", "char32_t", "class", "concept", "const", "constexpr", "decltype",
-			"double", "explicit", "export", "extern", "enum", "extern", "float", "friend", "inline", "int", "long",
-			"module", "mutable", "namespace", "private", "protected", "public", "register", "restrict", "short",
-			"signed", "static", "struct", "template", "typedef", "typeid", "typename", "union", "using", "unsigned",
-			"virtual", "void", "volatile", "wchar_t"
-		};
-
-		for (auto& keyword : keywords) { language.keywords.insert(keyword); }
-		for (auto& declaration : declarations) { language.declarations.insert(declaration); }
-
-		language.isPunctuation = isCStylePunctuation;
-		language.getIdentifier = getCStyleIdentifier;
-		language.getNumber = getCStyleNumber;
-		initialized = true;
-	}
-
-	return &language;
-}
-
-
-//
-//	getCsStyleNumber
-//
-
-static TextEditor::Iterator getCsStyleNumber(TextEditor::Iterator start, TextEditor::Iterator end) {
-	TextEditor::Iterator i = start;
-	TextEditor::Iterator marker;
-
-
-{
-	ImWchar yych;
-	unsigned int yyaccept = 0;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '.': goto yy3;
-		case '0': goto yy4;
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy6;
-		default:
-			if (i >= end) goto yy49;
-			goto yy1;
-	}
-yy1:
-	++i;
-yy2:
-	{ return start; }
-yy3:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy8;
-		default: goto yy2;
-	}
-yy4:
-	yyaccept = 0;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 0x00: goto yy5;
-		case 'B':
-		case 'b': goto yy12;
-		case 'X':
-		case 'x': goto yy15;
-		default: goto yy7;
-	}
-yy5:
-	{ return i; }
-yy6:
-	yyaccept = 0;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-yy7:
-	switch (yych) {
-		case '.': goto yy10;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case '_': goto yy6;
-		case 'L': goto yy13;
-		case 'U':
-		case 'u': goto yy14;
-		case 'l': goto yy16;
-		default: goto yy5;
-	}
-yy8:
-	yyaccept = 1;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case '_': goto yy8;
-		case 'E':
-		case 'e': goto yy17;
-		case 'F':
-		case 'L':
-		case 'f':
-		case 'l': goto yy18;
-		default: goto yy9;
-	}
-yy9:
-	{ return i; }
-yy10:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy19;
-		default: goto yy11;
-	}
-yy11:
-	i = marker;
-	switch (yyaccept) {
-		case 0: goto yy5;
-		case 1: goto yy9;
-		default: goto yy20;
-	}
-yy12:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1': goto yy21;
-		default: goto yy11;
-	}
-yy13:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy23;
-		case 'U':
-		case 'u': goto yy24;
-		default: goto yy5;
-	}
-yy14:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy25;
-		case 'l': goto yy26;
-		default: goto yy5;
-	}
-yy15:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case 'A':
-		case 'B':
-		case 'C':
-		case 'D':
-		case 'E':
-		case 'F':
-		case 'a':
-		case 'b':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f': goto yy27;
-		default: goto yy11;
-	}
-yy16:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy24;
-		case 'l': goto yy23;
-		default: goto yy5;
-	}
-yy17:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '+':
-		case '-': goto yy29;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case '_': goto yy30;
-		default: goto yy11;
-	}
-yy18:
-	++i;
-	goto yy9;
-yy19:
-	yyaccept = 2;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case '_': goto yy19;
-		case 'E':
-		case 'e': goto yy31;
-		case 'F':
-		case 'L':
-		case 'f':
-		case 'l': goto yy32;
-		default: goto yy20;
-	}
-yy20:
-	{ return i; }
-yy21:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '_': goto yy21;
-		case 'L': goto yy33;
-		case 'U':
-		case 'u': goto yy34;
-		case 'l': goto yy35;
-		default: goto yy22;
-	}
-yy22:
-	{ return i; }
-yy23:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy24;
-		default: goto yy5;
-	}
-yy24:
-	++i;
-	goto yy5;
-yy25:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy24;
-		default: goto yy5;
-	}
-yy26:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'l': goto yy24;
-		default: goto yy5;
-	}
-yy27:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case 'A':
-		case 'B':
-		case 'C':
-		case 'D':
-		case 'E':
-		case 'F':
-		case '_':
-		case 'a':
-		case 'b':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f': goto yy27;
-		case 'L': goto yy36;
-		case 'U':
-		case 'u': goto yy37;
-		case 'l': goto yy38;
-		default: goto yy28;
-	}
-yy28:
-	{ return i; }
-yy29:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case '_': goto yy30;
-		default: goto yy11;
-	}
-yy30:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case '_': goto yy30;
-		case 'F':
-		case 'L':
-		case 'f':
-		case 'l': goto yy18;
-		default: goto yy9;
-	}
-yy31:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '+':
-		case '-': goto yy39;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case '_': goto yy40;
-		default: goto yy11;
-	}
-yy32:
-	++i;
-	goto yy20;
-yy33:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy41;
-		case 'U':
-		case 'u': goto yy42;
-		default: goto yy22;
-	}
-yy34:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy43;
-		case 'l': goto yy44;
-		default: goto yy22;
-	}
-yy35:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy42;
-		case 'l': goto yy41;
-		default: goto yy22;
-	}
-yy36:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy45;
-		case 'U':
-		case 'u': goto yy46;
-		default: goto yy28;
-	}
-yy37:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy47;
-		case 'l': goto yy48;
-		default: goto yy28;
-	}
-yy38:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy46;
-		case 'l': goto yy45;
-		default: goto yy28;
-	}
-yy39:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case '_': goto yy40;
-		default: goto yy11;
-	}
-yy40:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case '_': goto yy40;
-		case 'F':
-		case 'L':
-		case 'f':
-		case 'l': goto yy32;
-		default: goto yy20;
-	}
-yy41:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy42;
-		default: goto yy22;
-	}
-yy42:
-	++i;
-	goto yy22;
-yy43:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy42;
-		default: goto yy22;
-	}
-yy44:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'l': goto yy42;
-		default: goto yy22;
-	}
-yy45:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'U':
-		case 'u': goto yy46;
-		default: goto yy28;
-	}
-yy46:
-	++i;
-	goto yy28;
-yy47:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'L': goto yy46;
-		default: goto yy28;
-	}
-yy48:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'l': goto yy46;
-		default: goto yy28;
-	}
-yy49:
-	{ return start; }
-}
-
-}
-
-
-//
-//	TextEditor::Language::Cs
-//
-
-const TextEditor::Language* TextEditor::Language::Cs() {
-	static bool initialized = false;
-	static TextEditor::Language language;
-
-	if (!initialized) {
-		language.name = "C#";
-		language.preprocess = '#';
-		language.singleLineComment = "//";
-		language.commentStart = "/*";
-		language.commentEnd = "*/";
-		language.hasSingleQuotedStrings = true;
-		language.hasDoubleQuotedStrings = true;
-		language.stringEscape = '\\';
-
-		static const char* const keywords[] = {
-			"abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class", "const", "continue",
-			"decimal", "default", "delegate", "do", "double", "else", "enum", "event", "explicit", "extern", "false", "finally",
-			"fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "in (generic modifier)", "int", "interface",
-			"internal", "is", "lock", "long", "namespace", "new", "null", "object", "operator", "out", "override", "params",
-			"private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc",
-			"static", "string", "struct", "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked",
-			"unsafe", "ushort", "using", "using static", "void", "volatile", "while"
-		};
-
-		for (auto& keyword : keywords) { language.keywords.insert(keyword); }
-
-		language.isPunctuation = isCStylePunctuation;
-		language.getIdentifier = getCStyleIdentifier;
-		language.getNumber = getCsStyleNumber;
-		initialized = true;
-	}
-
-	return &language;
-}
-
-
-//
-//	TextEditor::Language::AngelScript
-//
-
-const TextEditor::Language* TextEditor::Language::AngelScript() {
-	static bool initialized = false;
-	static TextEditor::Language language;
-
-	if (!initialized) {
-		language.name = "AngelScript";
-		language.preprocess = '#';
-		language.singleLineComment = "//";
-		language.commentStart = "/*";
-		language.commentEnd = "*/";
-		language.hasSingleQuotedStrings = true;
-		language.hasDoubleQuotedStrings = true;
-		language.stringEscape = '\\';
-
-		static const char* const keywords[] = {
-			"and", "abstract", "auto", "bool", "break", "case", "cast", "class", "const", "continue", "default",
-			"do", "double", "else", "enum", "false", "final", "float", "for", "from", "funcdef", "function", "get",
-			"if", "import", "in", "inout", "int", "interface", "int8", "int16", "int32", "int64", "is", "mixin",
-			"namespace", "not", "null", "or", "out", "override", "private", "protected", "return", "set", "shared",
-			"super", "switch", "this ", "true", "typedef", "uint", "uint8", "uint16", "uint32", "uint64", "void",
-			"while", "xor"
-		};
-
-		for (auto& keyword : keywords) { language.keywords.insert(keyword); }
-
-		language.isPunctuation = isCStylePunctuation;
-		language.getIdentifier = getCStyleIdentifier;
-		language.getNumber = getCStyleNumber;
-		initialized = true;
-	}
-
-	return &language;
-}
-
-
-//
-//	getLuaStyleNumber
-//
-
-static TextEditor::Iterator getLuaStyleNumber(TextEditor::Iterator start, TextEditor::Iterator end) {
-	TextEditor::Iterator i = start;
-	TextEditor::Iterator marker;
-
-
-{
-	ImWchar yych;
-	unsigned int yyaccept = 0;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '.': goto yy4;
-		case '0': goto yy5;
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy6;
-		default:
-			if (i >= end) goto yy1;
-			goto yy2;
-	}
-yy1:
-	{ return i; }
-yy2:
-	++i;
-yy3:
-	{ return start; }
-yy4:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy8;
-		default: goto yy3;
-	}
-yy5:
-	yyaccept = 0;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 0x00: goto yy1;
-		case 'X':
-		case 'x': goto yy10;
-		default: goto yy7;
-	}
-yy6:
-	++i;
-	yych = i < end ? *i : 0;
-yy7:
-	switch (yych) {
-		case '.': goto yy8;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy6;
-		default: goto yy1;
-	}
-yy8:
-	yyaccept = 1;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy8;
-		case 'E':
-		case 'e': goto yy12;
-		default: goto yy9;
-	}
-yy9:
-	{ return i; }
-yy10:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case 'A':
-		case 'B':
-		case 'C':
-		case 'D':
-		case 'E':
-		case 'F':
-		case 'a':
-		case 'b':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f': goto yy13;
-		default: goto yy11;
-	}
-yy11:
-	i = marker;
-	if (yyaccept == 0) goto yy1;
-	else goto yy9;
-yy12:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '+':
-		case '-': goto yy15;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy16;
-		default: goto yy11;
-	}
-yy13:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '.': goto yy17;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case 'A':
-		case 'B':
-		case 'C':
-		case 'D':
-		case 'E':
-		case 'F':
-		case 'a':
-		case 'b':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f': goto yy13;
-		case 'P':
-		case 'p': goto yy18;
-		default: goto yy14;
-	}
-yy14:
-	{ return i; }
-yy15:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy16;
-		default: goto yy11;
-	}
-yy16:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy16;
-		default: goto yy9;
-	}
-yy17:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case 'A':
-		case 'B':
-		case 'C':
-		case 'D':
-		case 'E':
-		case 'F':
-		case 'a':
-		case 'b':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f': goto yy17;
-		case 'P':
-		case 'p': goto yy18;
-		default: goto yy14;
-	}
-yy18:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 0x00: goto yy14;
-		case '+':
-		case '-': goto yy19;
-		default: goto yy20;
-	}
-yy19:
-	++i;
-	yych = i < end ? *i : 0;
-yy20:
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case 'A':
-		case 'B':
-		case 'C':
-		case 'D':
-		case 'E':
-		case 'F':
-		case 'a':
-		case 'b':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f': goto yy19;
-		default: goto yy14;
-	}
-}
-
-}
-
-
-//
-//	isLuaStylePunctuation
-//	[]{}!%#^&*()-+=~|<>?:/;,.
-//
-
-static bool isLuaStylePunctuation(ImWchar character) {
-	static const bool punctuation[128] = {
-		false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-		false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-		false,  true, false,  true, false,  true,  true, false,  true,  true,  true,  true,  true,  true,  true,  true,
-		false, false, false, false, false, false, false, false, false, false,  true,  true,  true,  true,  true,  true,
-		false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-		false, false, false, false, false, false, false, false, false, false, false,  true, false,  true,  true, false,
-		false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-		false, false, false, false, false, false, false, false, false, false, false,  true,  true,  true,  true, false,
-	};
-
-	return character < 127 ? punctuation[character] : false;
-}
-
-
-//
-//	luaCommentLevelStart
-//
-
-static TextEditor::Iterator luaCommentLevelStart(TextEditor::Iterator start, TextEditor::Iterator end, size_t& level) {
-	TextEditor::Iterator i = start;
-	TextEditor::Iterator marker;
-
-
-{
-	ImWchar yych;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '-': goto yy24;
-		default:
-			if (i >= end) goto yy29;
-			goto yy22;
-	}
-yy22:
-	++i;
-yy23:
-	{ return start; }
-yy24:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '-': goto yy25;
-		default: goto yy23;
-	}
-yy25:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '[': goto yy27;
-		default: goto yy26;
-	}
-yy26:
-	i = marker;
-	goto yy23;
-yy27:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '=': goto yy27;
-		case '[': goto yy28;
-		default: goto yy26;
-	}
-yy28:
-	++i;
-	{
-		level = i - start - 4;
-		return i;
-	}
-yy29:
-	{ return start; }
-}
-
-}
-
-
-//
-//	luaCommentLevelEnd
-//
-
-static TextEditor::Iterator luaCommentLevelEnd(TextEditor::Iterator start, TextEditor::Iterator end, size_t& level) {
-	TextEditor::Iterator i = start;
-	TextEditor::Iterator marker;
-
-
-{
-	ImWchar yych;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case ']': goto yy33;
-		default:
-			if (i >= end) goto yy37;
-			goto yy31;
-	}
-yy31:
-	++i;
-yy32:
-	{ return start; }
-yy33:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '=': goto yy34;
-		case ']': goto yy36;
-		default: goto yy32;
-	}
-yy34:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '=': goto yy34;
-		case ']': goto yy36;
-		default: goto yy35;
-	}
-yy35:
-	i = marker;
-	goto yy32;
-yy36:
-	++i;
-	{
-		level = i - start - 2;
-		return i;
-	}
-yy37:
-	{ return start; }
-}
-
-}
-
-
-//
-//	luaStringLevelStart
-//
-
-static TextEditor::Iterator luaStringLevelStart(TextEditor::Iterator start, TextEditor::Iterator end, size_t& level) {
-	TextEditor::Iterator i = start;
-	TextEditor::Iterator marker;
-
-
-{
-	ImWchar yych;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '[': goto yy41;
-		default:
-			if (i >= end) goto yy45;
-			goto yy39;
-	}
-yy39:
-	++i;
-yy40:
-	{ return start; }
-yy41:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '=': goto yy42;
-		case '[': goto yy44;
-		default: goto yy40;
-	}
-yy42:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '=': goto yy42;
-		case '[': goto yy44;
-		default: goto yy43;
-	}
-yy43:
-	i = marker;
-	goto yy40;
-yy44:
-	++i;
-	{
-		level = i - start - 2;
-		return i;
-	}
-yy45:
-	{ return start; }
-}
-
-}
-
-
-//
-//	luaStringLevelEnd
-//
-
-static TextEditor::Iterator luaStringLevelEnd(TextEditor::Iterator start, TextEditor::Iterator end, size_t& level) {
-	TextEditor::Iterator i = start;
-	TextEditor::Iterator marker;
-
-
-{
-	ImWchar yych;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case ']': goto yy49;
-		default:
-			if (i >= end) goto yy53;
-			goto yy47;
-	}
-yy47:
-	++i;
-yy48:
-	{ return start; }
-yy49:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '=': goto yy50;
-		case ']': goto yy52;
-		default: goto yy48;
-	}
-yy50:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '=': goto yy50;
-		case ']': goto yy52;
-		default: goto yy51;
-	}
-yy51:
-	i = marker;
-	goto yy48;
-yy52:
-	++i;
-	{
-		level = i - start - 2;
-		return i;
-	}
-yy53:
-	{ return start; }
-}
-
-}
-
-
-//
-//	TextEditor::Language::Lua
-//
-
-const TextEditor::Language* TextEditor::Language::Lua() {
-	static bool initialized = false;
-	static TextEditor::Language language;
-
-	if (!initialized) {
-		language.name = "Lua";
-		language.singleLineComment = "--";
-		language.commentLevelStart = luaCommentLevelStart;
-		language.commentLevelEnd = luaCommentLevelEnd;
-		language.hasSingleQuotedStrings = true;
-		language.hasDoubleQuotedStrings = true;
-		language.stringLevelStart = luaStringLevelStart;
-		language.stringLevelEnd = luaStringLevelEnd;
-		language.stringEscape = '\\';
-
-		static const char* const keywords[] = {
-			"and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in", "local", "nil",
-			"not", "or", "repeat", "return", "then", "true", "until", "while"
-		};
-
-		static const char* const identifiers[] = {
-			"_G", "_VERSION", "abs", "acos", "asin", "assert", "atan", "atan2", "byte", "ceil", "char", "clock", "close",
-			"collectgarbage", "concat", "coroutine", "cos", "cosh", "cpath", "create", "date", "debug", "deg", "difftime",
-			"dofile", "dump", "error", "execute", "exit", "exp", "find", "floor", "flush", "fmod", "format", "frexp", "getenv",
-			"getfenv", "gethook", "getinfo", "getlocal", "getmetatable", "getregistry", "getupvalue", "gmatch", "gsub", "huge",
-			"input", "insert", "io", "ipairs", "ldexp", "len", "lines", "load", "loaded", "loaders", "loadfile", "loadlib",
-			"loadstring", "log", "log10", "lower", "match", "math", "max", "maxn", "min", "modf", "module", "next", "open",
-			"os", "output", "package", "pairs", "path", "pcall", "pi", "popen", "pow", "preload", "print", "rad", "random",
-			"randomseed", "rawequal", "rawget", "rawset", "read", "remove", "rename", "rep", "require", "resume", "reverse",
-			"running", "seeall", "seek", "select", "setfenv", "sethook", "setlocal", "setlocale", "setmetatable", "setupvalue",
-			"setvbuf", "sin", "sinh", "sort", "sqrt", "status", "stderr", "stdin", "stdout", "string", "sub", "table", "tan",
-			"tanh", "time", "tmpfile", "tmpname", "tonumber", "tostring", "traceback", "type", "unpack", "upper", "wrap",
-			"write", "xpcall", "yield"
-		};
-
-		for (auto& keyword : keywords) { language.keywords.insert(keyword); }
-		for (auto& identifier : identifiers) { language.identifiers.insert(identifier); }
-
-		language.isPunctuation = isLuaStylePunctuation;
-		language.getIdentifier = getCStyleIdentifier;
-		language.getNumber = getLuaStyleNumber;
-		initialized = true;
-	}
-
-	return &language;
-}
-
-
-//
-//	getPythonStyleNumber
-//
-
-static TextEditor::Iterator getPythonStyleNumber(TextEditor::Iterator start, TextEditor::Iterator end) {
-	TextEditor::Iterator i = start;
-	TextEditor::Iterator marker;
-
-
-{
-	ImWchar yych;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0': goto yy2;
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy4;
-		default:
-			if (i >= end) goto yy18;
-			goto yy1;
-	}
-yy1:
-	++i;
-	{ return start; }
-yy2:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 0x00: goto yy3;
-		case 'B':
-		case 'b': goto yy9;
-		case 'O':
-		case 'o': goto yy11;
-		case 'X':
-		case 'x': goto yy12;
-		default: goto yy5;
-	}
-yy3:
-	{
-		return i;
-	}
-yy4:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-yy5:
-	switch (yych) {
-		case '+':
-		case '-':
-		case 'E':
-		case 'e': goto yy6;
-		case '.': goto yy8;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case '_': goto yy4;
-		case 'J':
-		case 'j': goto yy10;
-		default: goto yy3;
-	}
-yy6:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy13;
-		default: goto yy7;
-	}
-yy7:
-	i = marker;
-	goto yy3;
-yy8:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy14;
-		default: goto yy7;
-	}
-yy9:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '_': goto yy15;
-		default: goto yy7;
-	}
-yy10:
-	++i;
-	goto yy3;
-yy11:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '_': goto yy16;
-		default: goto yy7;
-	}
-yy12:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case 'A':
-		case 'B':
-		case 'C':
-		case 'D':
-		case 'E':
-		case 'F':
-		case '_':
-		case 'a':
-		case 'b':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f': goto yy17;
-		default: goto yy7;
-	}
-yy13:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case '_': goto yy13;
-		case 'J':
-		case 'j': goto yy10;
-		default: goto yy3;
-	}
-yy14:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '+':
-		case '-':
-		case 'E':
-		case 'e': goto yy6;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case '_': goto yy14;
-		case 'J':
-		case 'j': goto yy10;
-		default: goto yy3;
-	}
-yy15:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '_': goto yy15;
-		default: goto yy3;
-	}
-yy16:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '_': goto yy16;
-		default: goto yy3;
-	}
-yy17:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9':
-		case 'A':
-		case 'B':
-		case 'C':
-		case 'D':
-		case 'E':
-		case 'F':
-		case '_':
-		case 'a':
-		case 'b':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f': goto yy17;
-		default: goto yy3;
-	}
-yy18:
-	{ return start; }
-}
-
-}
-
-
-//
-//	TextEditor::Language::Python
-//
-
-const TextEditor::Language* TextEditor::Language::Python() {
-	static bool initialized = false;
-	static TextEditor::Language language;
-
-	if (!initialized) {
-		language.name = "Python";
-		language.singleLineComment = "#";
-		language.hasSingleQuotedStrings = true;
-		language.hasDoubleQuotedStrings = true;
-		language.otherStringStart = "\"\"\"";
-		language.otherStringEnd = "\"\"\"";
-		language.otherStringAltStart = "'''";
-		language.otherStringAltEnd = "'''";
-		language.stringEscape = '\\';
-		language.indentationForBlocks = true;
-
-		static const char* const keywords[] = {
-			"False", "await", "else", "import", "pass", "None", "break", "except", "in", "raise", "True",
-			"class", "finally", "is", "return", "and", "continue", "for", "lambda", "try", "as", "def",
-			"from", "nonlocal", "while", "assert", "del", "global", "not", "with", "async", "elif",
-			"if", "or", "yield"
-		};
-
-		for (auto& keyword : keywords) { language.keywords.insert(keyword); }
-
-		language.isPunctuation = isCStylePunctuation;
-		language.getIdentifier = getCStyleIdentifier;
-		language.getNumber = getPythonStyleNumber;
-		initialized = true;
-	}
-
-	return &language;
-}
-
-
-//
-//	TextEditor::Language::Glsl
-//
-
-const TextEditor::Language* TextEditor::Language::Glsl() {
-	static bool initialized = false;
-	static TextEditor::Language language;
-
-	if (!initialized) {
-		language.name = "GLSL";
-		language.preprocess = '#';
-		language.singleLineComment = "//";
-		language.commentStart = "/*";
-		language.commentEnd = "*/";
-		language.hasSingleQuotedStrings = true;
-		language.hasDoubleQuotedStrings = true;
-		language.stringEscape = '\\';
-
-		// source: https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.4.60.html
-		static const char* const keywords[] = {
-			"atomic_uint", "attribute", "bool", "break", "buffer", "bvec2", "bvec3", "bvec4", "case", "centroid",
-			"coherent", "const", "continue", "default", "discard", "dmat2", "dmat2x2", "dmat2x3", "dmat2x4", "dmat3",
-			"dmat3x2", "dmat3x3", "dmat3x4", "dmat4", "dmat4x2", "dmat4x3", "dmat4x4", "do", "double", "dvec2", "dvec3",
-			"dvec4", "else", "false", "flat", "float", "for", "highp", "if", "iimage1D", "iimage1DArray", "iimage2D",
-			"iimage2DArray", "iimage2DMS", "iimage2DMSArray", "iimage2DRect", "iimage3D", "iimageBuffer", "iimageCube",
-			"iimageCubeArray", "image1D", "image1DArray", "image2D", "image2DArray", "image2DMS", "image2DMSArray",
-			"image2DRect", "image3D", "imageBuffer", "imageCube", "imageCubeArray", "in", "inout", "int", "invariant",
-			"isampler1D", "isampler1DArray", "isampler2D", "isampler2DArray", "isampler2DMS", "isampler2DMSArray",
-			"isampler2DRect", "isampler3D", "isamplerBuffer", "isamplerCube", "isamplerCubeArray", "ivec2", "ivec3",
-			"ivec4", "layout", "lowp", "mat2", "mat2x2", "mat2x3", "mat2x4", "mat3", "mat3x2", "mat3x3", "mat3x4",
-			"mat4", "mat4x2", "mat4x3", "mat4x4", "mediump", "noperspective", "out", "patch", "precise", "precision",
-			"readonly", "restrict", "return", "sample", "sampler1D", "sampler1DArray", "sampler1DArrayShadow",
-			"sampler1DShadow", "sampler2D", "sampler2DArray", "sampler2DArrayShadow", "sampler2DMS", "sampler2DMSArray",
-			"sampler2DRect", "sampler2DRectShadow", "sampler2DShadow", "sampler3D", "samplerBuffer", "samplerCube",
-			"samplerCubeArray", "samplerCubeArrayShadow", "samplerCubeShadow", "shared", "smooth", "struct", "subroutine",
-			"switch", "true", "uimage1D", "uimage1DArray", "uimage2D", "uimage2DArray", "uimage2DMS", "uimage2DMSArray",
-			"uimage2DRect", "uimage3D", "uimageBuffer", "uimageCube", "uimageCubeArray", "uint", "uniform", "usampler1D",
-			"usampler1DArray", "usampler2D", "usampler2DArray", "usampler2DMS", "usampler2DMSArray", "usampler2DRect",
-			"usampler3D", "usamplerBuffer", "usamplerCube", "usamplerCubeArray", "uvec2", "uvec3", "uvec4", "varying",
-			"vec2", "vec3", "vec4", "void", "volatile", "while", "writeonly"
-		};
-
-		for (auto& keyword : keywords) { language.keywords.insert(keyword); }
-
-		language.isPunctuation = isCStylePunctuation;
-		language.getIdentifier = getCStyleIdentifier;
-		language.getNumber = getCStyleNumber;
-		initialized = true;
-	}
-
-	return &language;
-}
-
-
-//
-//	TextEditor::Language::Hlsl
-//
-
-const TextEditor::Language* TextEditor::Language::Hlsl() {
-	static bool initialized = false;
-	static TextEditor::Language language;
-
-	if (!initialized) {
-		language.name = "HLSL";
-		language.preprocess = '#';
-		language.singleLineComment = "//";
-		language.commentStart = "/*";
-		language.commentEnd = "*/";
-		language.hasSingleQuotedStrings = true;
-		language.hasDoubleQuotedStrings = true;
-		language.stringEscape = '\\';
-
-		static const char* const keywords[] = {
-			"AppendStructuredBuffer", "asm", "asm_fragment", "BlendState", "bool", "break", "Buffer",
-			"ByteAddressBuffer", "case", "cbuffer", "centroid", "class", "column_major", "compile",
-			"compile_fragment", "CompileShader", "const", "continue", "ComputeShader", "ConsumeStructuredBuffer",
-			"default", "DepthStencilState", "DepthStencilView", "discard", "do", "double", "DomainShader", "dword",
-			"else", "export", "extern", "false", "float", "for", "fxgroup", "GeometryShader", "groupshared", "half",
-			"Hullshader", "if", "in", "inline", "inout", "InputPatch", "int", "interface", "line", "lineadj",
-			"linear", "LineStream", "matrix", "min16float", "min10float", "min16int", "min12int", "min16uint",
-			"namespace", "nointerpolation", "noperspective", "NULL", "out", "OutputPatch", "packoffset",
-			"pass", "pixelfragment", "PixelShader", "point", "PointStream", "precise", "RasterizerState",
-			"RenderTargetView", "return", "register", "row_major", "RWBuffer", "RWByteAddressBuffer",
-			"RWStructuredBuffer", "RWTexture1D", "RWTexture1DArray", "RWTexture2D", "RWTexture2DArray",
-			"RWTexture3D", "sample", "sampler", "SamplerState", "SamplerComparisonState", "shared",
-			"snorm", "stateblock", "stateblock_state", "static", "string", "struct", "switch", "StructuredBuffer",
-			"tbuffer", "technique", "technique10", "technique11", "texture", "Texture1D", "Texture1DArray",
-			"Texture2D", "Texture2DArray", "Texture2DMS", "Texture2DMSArray", "Texture3D", "TextureCube",
-			"TextureCubeArray", "true", "typedef", "triangle", "triangleadj", "TriangleStream", "uint",
-			"uniform", "unorm", "unsigned", "vector", "vertexfragment", "VertexShader", "void", "volatile", "while",
-			"bool1", "bool2", "bool3", "bool4", "double1", "double2", "double3", "double4", "float1", "float2",
-			"float3", "float4", "int1", "int2", "int3", "int4", "in", "out", "inout", "uint1", "uint2", "uint3",
-			"uint4", "dword1", "dword2", "dword3", "dword4", "half1", "half2", "half3", "half4", "float1x1",
-			"float2x1", "float3x1", "float4x1", "float1x2", "float2x2", "float3x2", "float4x2",
-			"float1x3", "float2x3", "float3x3", "float4x3", "float1x4", "float2x4", "float3x4", "float4x4",
-			"half1x1", "half2x1", "half3x1", "half4x1", "half1x2", "half2x2", "half3x2", "half4x2",
-			"half1x3", "half2x3", "half3x3", "half4x3", "half1x4", "half2x4", "half3x4", "half4x4",
-		};
-
-		for (auto& keyword : keywords) { language.keywords.insert(keyword); }
-
-		language.isPunctuation = isCStylePunctuation;
-		language.getIdentifier = getCStyleIdentifier;
-		language.getNumber = getCStyleNumber;
-		initialized = true;
-	}
-
-	return &language;
-}
-//	tokenizeJson
-//
-
-static TextEditor::Iterator tokenizeJson(TextEditor::Iterator start, TextEditor::Iterator end, TextEditor::Color& color) {
-	TextEditor::Iterator i = start;
-	TextEditor::Iterator marker;
-
-
-{
-	ImWchar yych;
-	unsigned int yyaccept = 0;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '"': goto yy3;
-		case ',':
-		case '[':
-		case ']':
-		case '{':
-		case '}': goto yy4;
-		case '-': goto yy5;
-		case '0': goto yy6;
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy8;
-		case 'f': goto yy9;
-		case 'n': goto yy10;
-		case 't': goto yy11;
-		default:
-			if (i >= end) goto yy31;
-			goto yy1;
-	}
-yy1:
-	++i;
-yy2:
-	{ return start; }
-yy3:
-	yyaccept = 0;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	if (yych <= 0x00) {
-		if (i >= end) goto yy2;
-		goto yy12;
-	}
-	goto yy13;
-yy4:
-	++i;
-	{
-		color = TextEditor::Color::punctuation;
-		return i;
-	}
-yy5:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0': goto yy6;
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy8;
-		default: goto yy2;
-	}
-yy6:
-	yyaccept = 1;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '.': goto yy16;
-		case 'E':
-		case 'e': goto yy18;
-		default: goto yy7;
-	}
-yy7:
-	{
-		color = TextEditor::Color::number;
-		return i;
-	}
-yy8:
-	yyaccept = 1;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '.': goto yy16;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy8;
-		case 'E':
-		case 'e': goto yy18;
-		default: goto yy7;
-	}
-yy9:
-	yyaccept = 0;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'a': goto yy19;
-		default: goto yy2;
-	}
-yy10:
-	yyaccept = 0;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'u': goto yy20;
-		default: goto yy2;
-	}
-yy11:
-	yyaccept = 0;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'r': goto yy21;
-		default: goto yy2;
-	}
-yy12:
-	++i;
-	yych = i < end ? *i : 0;
-yy13:
-	switch (yych) {
-		case '"': goto yy14;
-		default:
-			if (i >= end) goto yy17;
-			goto yy12;
-	}
-yy14:
-	yyaccept = 2;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 0x08:
-		case '\t':
-		case '\v':
-		case '\f':
-		case ' ': goto yy22;
-		case ':': goto yy23;
-		default: goto yy15;
-	}
-yy15:
-	{
-		color = TextEditor::Color::string;
-		return i;
-	}
-yy16:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy24;
-		default: goto yy17;
-	}
-yy17:
-	i = marker;
-	switch (yyaccept) {
-		case 0: goto yy2;
-		case 1: goto yy7;
-		default: goto yy15;
-	}
-yy18:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '+':
-		case '-': goto yy25;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy26;
-		default: goto yy17;
-	}
-yy19:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'l': goto yy27;
-		default: goto yy17;
-	}
-yy20:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'l': goto yy28;
-		default: goto yy17;
-	}
-yy21:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'u': goto yy29;
-		default: goto yy17;
-	}
-yy22:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 0x08:
-		case '\t':
-		case '\v':
-		case '\f':
-		case ' ': goto yy22;
-		case ':': goto yy23;
-		default: goto yy17;
-	}
-yy23:
-	++i;
-	{
-		color = TextEditor::Color::identifier;
-		return i;
-	}
-yy24:
-	yyaccept = 1;
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy24;
-		case 'E':
-		case 'e': goto yy18;
-		default: goto yy7;
-	}
-yy25:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy26;
-		default: goto yy17;
-	}
-yy26:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy26;
-		default: goto yy7;
-	}
-yy27:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 's': goto yy29;
-		default: goto yy17;
-	}
-yy28:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'l': goto yy30;
-		default: goto yy17;
-	}
-yy29:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'e': goto yy30;
-		default: goto yy17;
-	}
-yy30:
-	++i;
-	{
-		color = TextEditor::Color::knownIdentifier;
-		return i;
-	}
-yy31:
-	{ return start; }
-}
-
-}
-
-
-//
-//	TextEditor::Language::Json
-//
-
-const TextEditor::Language* TextEditor::Language::Json() {
-	static bool initialized = false;
-	static TextEditor::Language language;
-
-	if (!initialized) {
-		language.name = "JSON";
-
-		static const char* const keywords[] = {
-			"false", "null", "true"
-		};
-
-		for (auto& keyword : keywords) { language.keywords.insert(keyword); }
-
-		language.customTokenizer = tokenizeJson;
-		initialized = true;
-	}
-
-	return &language;
-}
-
-
-//
-//	tokenizeMarkdown
-//
-
-static TextEditor::Iterator tokenizeMarkdown(TextEditor::Iterator start, TextEditor::Iterator end, TextEditor::Color& color) {
-	TextEditor::Iterator i = start;
-	TextEditor::Iterator marker;
-
-
-{
-	ImWchar yych;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '!': goto yy3;
-		case '#': goto yy4;
-		case '*': goto yy6;
-		case '+': goto yy7;
-		case '-': goto yy8;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy10;
-		case ':':
-		case '|': goto yy11;
-		case '<': goto yy12;
-		case '[': goto yy13;
-		case '`': goto yy14;
-		case '~': goto yy15;
-		default:
-			if (i >= end) goto yy37;
-			goto yy1;
-	}
-yy1:
-	++i;
-yy2:
-	{ return start; }
-yy3:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '[': goto yy16;
-		default: goto yy2;
-	}
-yy4:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '\n': goto yy5;
-		default:
-			if (i >= end) goto yy5;
-			goto yy4;
-	}
-yy5:
-	{
-		color = TextEditor::Color::declaration;
-		return i;
-	}
-yy6:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case ' ': goto yy11;
-		case '*': goto yy20;
-		default:
-			if (i >= end) goto yy2;
-			goto yy18;
-	}
-yy7:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case ' ': goto yy11;
-		default: goto yy2;
-	}
-yy8:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case ' ': goto yy11;
-		default: goto yy9;
-	}
-yy9:
-	{
-		color = TextEditor::Color::punctuation;
-		return i;
-	}
-yy10:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '.': goto yy21;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy22;
-		default: goto yy2;
-	}
-yy11:
-	++i;
-	goto yy9;
-yy12:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case 'A':
-		case 'B':
-		case 'C':
-		case 'D':
-		case 'E':
-		case 'F':
-		case 'G':
-		case 'H':
-		case 'I':
-		case 'J':
-		case 'K':
-		case 'L':
-		case 'M':
-		case 'N':
-		case 'O':
-		case 'P':
-		case 'Q':
-		case 'R':
-		case 'S':
-		case 'T':
-		case 'U':
-		case 'V':
-		case 'W':
-		case 'X':
-		case 'Y':
-		case 'Z':
-		case 'a':
-		case 'b':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f':
-		case 'g':
-		case 'h':
-		case 'i':
-		case 'j':
-		case 'k':
-		case 'l':
-		case 'm':
-		case 'n':
-		case 'o':
-		case 'p':
-		case 'q':
-		case 'r':
-		case 's':
-		case 't':
-		case 'u':
-		case 'v':
-		case 'w':
-		case 'x':
-		case 'y':
-		case 'z': goto yy23;
-		default: goto yy2;
-	}
-yy13:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	if (yych <= 0x00) {
-		if (i >= end) goto yy2;
-		goto yy16;
-	}
-	goto yy17;
-yy14:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	if (yych <= 0x00) {
-		if (i >= end) goto yy2;
-		goto yy25;
-	}
-	goto yy26;
-yy15:
-	++i;
-	marker = i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '~': goto yy28;
-		default: goto yy2;
-	}
-yy16:
-	++i;
-	yych = i < end ? *i : 0;
-yy17:
-	switch (yych) {
-		case ']': goto yy24;
-		default:
-			if (i >= end) goto yy19;
-			goto yy16;
-	}
-yy18:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case ' ': goto yy19;
-		case '*': goto yy29;
-		default:
-			if (i >= end) goto yy19;
-			goto yy18;
-	}
-yy19:
-	i = marker;
-	goto yy2;
-yy20:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '*': goto yy19;
-		default:
-			if (i >= end) goto yy19;
-			goto yy30;
-	}
-yy21:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case ' ': goto yy11;
-		default: goto yy19;
-	}
-yy22:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '.': goto yy21;
-		case '0':
-		case '1':
-		case '2':
-		case '3':
-		case '4':
-		case '5':
-		case '6':
-		case '7':
-		case '8':
-		case '9': goto yy22;
-		default: goto yy19;
-	}
-yy23:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '>': goto yy31;
-		case 'A':
-		case 'B':
-		case 'C':
-		case 'D':
-		case 'E':
-		case 'F':
-		case 'G':
-		case 'H':
-		case 'I':
-		case 'J':
-		case 'K':
-		case 'L':
-		case 'M':
-		case 'N':
-		case 'O':
-		case 'P':
-		case 'Q':
-		case 'R':
-		case 'S':
-		case 'T':
-		case 'U':
-		case 'V':
-		case 'W':
-		case 'X':
-		case 'Y':
-		case 'Z':
-		case 'a':
-		case 'b':
-		case 'c':
-		case 'd':
-		case 'e':
-		case 'f':
-		case 'g':
-		case 'h':
-		case 'i':
-		case 'j':
-		case 'k':
-		case 'l':
-		case 'm':
-		case 'n':
-		case 'o':
-		case 'p':
-		case 'q':
-		case 'r':
-		case 's':
-		case 't':
-		case 'u':
-		case 'v':
-		case 'w':
-		case 'x':
-		case 'y':
-		case 'z': goto yy23;
-		default: goto yy19;
-	}
-yy24:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '(': goto yy32;
-		default: goto yy19;
-	}
-yy25:
-	++i;
-	yych = i < end ? *i : 0;
-yy26:
-	switch (yych) {
-		case '`': goto yy27;
-		default:
-			if (i >= end) goto yy19;
-			goto yy25;
-	}
-yy27:
-	++i;
-	{
-		color = TextEditor::Color::string;
-		return i;
-	}
-yy28:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '~': goto yy19;
-		default:
-			if (i >= end) goto yy19;
-			goto yy33;
-	}
-yy29:
-	++i;
-	{
-		color = TextEditor::Color::number;
-		return i;
-	}
-yy30:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '*': goto yy34;
-		default:
-			if (i >= end) goto yy19;
-			goto yy30;
-	}
-yy31:
-	++i;
-	{
-		color = TextEditor::Color::keyword;
-		return i;
-	}
-yy32:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case ')': goto yy35;
-		default:
-			if (i >= end) goto yy19;
-			goto yy32;
-	}
-yy33:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '~': goto yy36;
-		default:
-			if (i >= end) goto yy19;
-			goto yy33;
-	}
-yy34:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '*': goto yy29;
-		default: goto yy19;
-	}
-yy35:
-	++i;
-	{
-		color = TextEditor::Color::identifier;
-		return i;
-	}
-yy36:
-	++i;
-	yych = i < end ? *i : 0;
-	switch (yych) {
-		case '~': goto yy29;
-		default: goto yy19;
-	}
-yy37:
-	{ return start; }
-}
-
-}
-
-
-//
-//	TextEditor::Language::Markdown
-//
-
-const TextEditor::Language* TextEditor::Language::Markdown() {
-	static bool initialized = false;
-	static TextEditor::Language language;
-
-	if (!initialized) {
-		language.name = "Markdown";
-		language.commentStart = "<!--";
-		language.commentEnd = "-->";
-
-		language.customTokenizer = tokenizeMarkdown;
-		initialized = true;
-	}
-
-	return &language;
-}
-
-
-//
-//	TextEditor::Language::Sql
-//
-
-const TextEditor::Language* TextEditor::Language::Sql() {
-	static bool initialized = false;
-	static TextEditor::Language language;
-
-	if (!initialized) {
-		language.name = "SQL";
-		language.caseSensitive = false;
-		language.singleLineComment = "--";
-		language.commentStart = "/*";
-		language.commentEnd = "*/";
-		language.hasSingleQuotedStrings = true;
-		language.hasDoubleQuotedStrings = true;
-		language.stringEscape = '\\';
-
-		static const char* const keywords[] = {
-			"abs", "absent", "acos", "all", "allocate", "alter", "and", "any", "any_value", "are", "array", "array_agg",
-			"array_max_cardinality", "as", "asensitive", "asin", "asymmetric", "at", "atan", "atomic", "authorization",
-			"avg", "begin", "begin_frame", "begin_partition", "between", "bigint", "binary", "blob", "boolean", "both",
-			"btrim", "by", "call", "called", "cardinality", "cascaded", "case", "cast", "ceil", "ceiling", "char",
-			"character", "character_length", "char_length", "check", "classifier", "clob", "close", "coalesce", "collate",
-			"collect", "column", "commit", "condition", "connect", "constraint", "contains", "convert", "copy", "corr",
-			"corresponding", "cos", "cosh", "count", "covar_pop", "covar_samp", "create", "cross", "cube", "cume_dist",
-			"current", "current_catalog", "current_date", "current_default_transform_group", "current_path", "current_role",
-			"current_row", "current_schema", "current_time", "current_timestamp", "current_transform_group_for_type",
-			"current_user", "cursor", "cycle", "date", "day", "deallocate", "dec", "decfloat", "decimal", "declare",
-			"default", "define", "delete", "dense_rank", "deref", "describe", "deterministic", "disconnect", "distinct",
-			"double", "drop", "dynamic", "each", "element", "else", "empty", "end", "end-exec", "end_frame", "end_partition",
-			"equals", "escape", "every", "except", "exec", "execute", "exists", "exp", "external", "extract", "false", "fetch",
-			"filter", "first_value", "float", "floor", "for", "foreign", "frame_row", "free", "from", "full", "function",
-			"fusion", "get", "global", "grant", "greatest", "group", "grouping", "groups", "having", "hold", "hour",
-			"identity", "in", "indicator", "initial", "inner", "inout", "insensitive", "insert", "int", "integer",
-			"intersect", "intersection", "interval", "into", "is", "join", "json", "json_array", "json_arrayagg",
-			"json_exists", "json_object", "json_objectagg", "json_query", "json_scalar", "json_serialize", "json_table",
-			"json_table_primitive", "json_value", "lag", "language", "large", "last_value", "lateral", "lead", "leading",
-			"least", "left", "like", "like_regex", "limit", "listagg", "ln", "local", "localtime", "localtimestamp", "log", "log10",
-			"lower", "lpad", "ltrim", "match", "matches", "match_number", "match_recognize", "max", "member", "merge", "method",
-			"min", "minute", "mod", "modifies", "module", "month", "multiset", "national", "natural", "nchar", "nclob", "new",
-			"no", "none", "normalize", "not", "nth_value", "ntile", "null", "nullif", "numeric", "occurrences_regex",
-			"octet_length", "of", "offset", "old", "omit", "on", "one", "only", "open", "or", "order", "out", "outer", "over",
-			"overlaps", "overlay", "parameter", "partition", "pattern", "per", "percent", "percentile_cont", "percentile_disc",
-			"percent_rank", "period", "portion", "position", "position_regex", "power", "precedes", "precision", "prepare", "primary",
-			"procedure", "ptf", "range", "rank", "reads", "real", "recursive", "ref", "references", "referencing", "regr_avgx",
-			"regr_avgy", "regr_count", "regr_intercept", "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "release",
-			"result", "return", "returns", "revoke", "right", "rollback", "rollup", "row", "rows", "row_number", "rpad", "running",
-			"savepoint", "scope", "scroll", "search", "second", "seek", "select", "sensitive", "session_user", "set", "show", "similar",
-			"sin", "sinh", "skip", "smallint", "some", "specific", "specifictype", "sql", "sqlexception", "sqlstate", "sqlwarning", "sqrt",
-			"start", "static", "stddev_pop", "stddev_samp", "submultiset", "subset", "substring", "substring_regex", "succeeds",
-			"sum", "symmetric", "system", "system_time", "system_user", "table", "tablesample", "tan", "tanh", "then", "time",
-			"timestamp", "timezone_hour", "timezone_minute", "to", "trailing", "translate", "translate_regex", "translation",
-			"treat", "trigger", "trim", "trim_array", "true", "truncate", "uescape", "union", "unique", "unknown", "unnest",
-			"update", "upper", "user", "using", "value", "values", "value_of", "varbinary", "varchar", "varying", "var_pop",
-			"var_samp", "versioning", "when", "whenever", "where", "width_bucket", "window", "with", "within", "without", "year"
-		};
-
-		for (auto& keyword : keywords) { language.keywords.insert(keyword); }
-
-		language.isPunctuation = isCStylePunctuation;
-		language.getIdentifier = getCStyleIdentifier;
-		language.getNumber = getCStyleNumber;
-		initialized = true;
+const std::vector<std::string> TextEditor::GetRegisteredLanguages() {
+	if (!languagesRegistered) {
+		TextEditorLanguages::registerLanguages();
+		languagesRegistered = true;
 	}
 
-	return &language;
+	return builtinLanguages;
 }
