@@ -417,6 +417,9 @@ static qmodel_t *Mod_LoadModel (qmodel_t *mod, qboolean crash)
 		break;
 
 	default:
+		// item models (ammo, health) in maps/b_*.bsp can be replaced too
+		if (q_strncasecmp (mod->name, "maps/b_", 7) == 0 && Mod_LoadEnhancedModel (mod, NULL))
+			break;
 		Mod_LoadBrushModel (mod, buf);
 		break;
 	}
@@ -4406,7 +4409,7 @@ error:
 =================
 Mod_LoadEnhancedModel
 
-Looks for MD3 or MD5 replacement of MDL model.
+Looks for MD3 or MD5 replacement of MDL model or BSP item model.
 Returns true if it was loaded.
 =================
 */
