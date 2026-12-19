@@ -307,6 +307,17 @@ typedef struct meshst_s
 } meshst_t;
 //--
 
+// vertex of a pose in models with float poses (MD3, MD5)
+typedef struct meshxyzf_s
+{
+	float xyz[3];
+	signed char normal[4];
+} meshxyzf_t;
+
+// how pose vertices of aliashdr_t are stored
+#define	PV_QUAKE1	0	// MDL, trivertx_t with scale/scale_origin
+#define	PV_FLOAT	1	// MD3 and MD5, meshxyzf_t with unit scale
+
 typedef struct
 {
 	int					firstpose;
@@ -364,6 +375,14 @@ typedef struct {
 	intptr_t		indexes;        // offset into extradata: numindexes unsigned shorts
 	intptr_t		vertexes;       // offset into extradata: numposes*vertsperframe trivertx_t
 	//ericw --
+
+	//-- for models with float poses (PV_FLOAT), see Mod_FinishFloatModel
+	int			poseverttype;
+	intptr_t		nextsurface;    // offset to the next surface's aliashdr_t, 0 if last
+	int			vboxyzofs;      // offset in model's vbo of numposes*numverts_vbo meshxyzf_t
+	int			vbostofs;       // offset in model's vbo of numverts_vbo meshst_t
+	int			vboindexofs;    // offset in model's index vbo of numindexes unsigned shorts
+	//--
 
 	int					numposes;
 	int					poseverts;

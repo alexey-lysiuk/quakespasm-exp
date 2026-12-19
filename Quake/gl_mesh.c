@@ -547,6 +547,77 @@ static void GLMesh_LoadVertexBuffer (qmodel_t *m, const aliashdr_t *hdr)
 
 /*
 ================
+GLMesh_LoadVertexBufferFloat
+
+Upload all surfaces of a model with float poses (MD3, MD5) to VBOs.
+The offsets of each surface are computed in Mod_FinishFloatModel, so that
+extradata is not modified here.
+================
+*/
+void GLMesh_LoadVertexBufferFloat (qmodel_t *m, const aliashdr_t *first)
+{
+	const aliashdr_t *hdr;
+	byte *vbodata, *indexdata;
+	size_t vbosize = 0, indexsize = 0;
+
+	if (!gl_glsl_alias_able)
+		return;
+
+	for (hdr = first; ; hdr = (const aliashdr_t *) ((const byte *)hdr + hdr->nextsurface))
+	{
+		vbosize = q_max (vbosize, (size_t)hdr->vbostofs + hdr->numverts_vbo * sizeof (meshst_t));
+		indexsize = q_max (indexsize, (size_t)hdr->vboindexofs + hdr->numindexes * sizeof (unsigned short));
+		if (!hdr->nextsurface)
+			break;
+	}
+
+	if (!vbosize || !indexsize)
+		return;
+
+	vbodata = (byte *) calloc (1, vbosize);
+	indexdata = (byte *) calloc (1, indexsize);
+	if (!vbodata || !indexdata)
+		Sys_Error ("GLMesh_LoadVertexBufferFloat: out of memory");
+
+	for (hdr = first; ; hdr = (const aliashdr_t *) ((const byte *)hdr + hdr->nextsurface))
+	{
+		const aliasmesh_t *desc = (const aliasmesh_t *) ((const byte *)hdr + hdr->meshdesc);
+		meshst_t *st = (meshst_t *) (vbodata + hdr->vbostofs);
+		int v;
+
+		memcpy (vbodata + hdr->vboxyzofs, (const byte *)hdr + hdr->vertexes,
+			(size_t)hdr->numposes * hdr->numverts_vbo * sizeof (meshxyzf_t));
+		memcpy (indexdata + hdr->vboindexofs, (const byte *)hdr + hdr->indexes,
+			hdr->numindexes * sizeof (unsigned short));
+
+		for (v = 0; v < hdr->numverts_vbo; v++)
+		{
+			st[v].st[0] = desc[v].st[0];
+			st[v].st[1] = desc[v].st[1];
+		}
+
+		if (!hdr->nextsurface)
+			break;
+	}
+
+	GL_DeleteBuffersFunc (1, &m->meshindexesvbo);
+	GL_GenBuffersFunc (1, &m->meshindexesvbo);
+	GL_BindBufferFunc (GL_ELEMENT_ARRAY_BUFFER, m->meshindexesvbo);
+	GL_BufferDataFunc (GL_ELEMENT_ARRAY_BUFFER, indexsize, indexdata, GL_STATIC_DRAW);
+
+	GL_DeleteBuffersFunc (1, &m->meshvbo);
+	GL_GenBuffersFunc (1, &m->meshvbo);
+	GL_BindBufferFunc (GL_ARRAY_BUFFER, m->meshvbo);
+	GL_BufferDataFunc (GL_ARRAY_BUFFER, vbosize, vbodata, GL_STATIC_DRAW);
+
+	free (vbodata);
+	free (indexdata);
+
+	GL_ClearBufferBindings ();
+}
+
+/*
+================
 GLMesh_LoadVertexBuffers
 
 Loop over all precached alias models, and upload each one to a VBO.
@@ -567,8 +638,11 @@ void GLMesh_LoadVertexBuffers (void)
 		if (m->type != mod_alias) continue;
 
 		hdr = (const aliashdr_t *) Mod_Extradata (m);
-		
-		GLMesh_LoadVertexBuffer (m, hdr);
+
+		if (hdr->poseverttype == PV_FLOAT)
+			GLMesh_LoadVertexBufferFloat (m, hdr);
+		else
+			GLMesh_LoadVertexBuffer (m, hdr);
 	}
 }
 
