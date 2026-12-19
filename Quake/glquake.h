@@ -410,6 +410,7 @@ void DrawGLTriangleFan (glpoly_t *p);
 void DrawGLPoly (glpoly_t *p);
 void DrawWaterPoly (glpoly_t *p);
 void GL_MakeAliasModelDisplayLists (qmodel_t *m, aliashdr_t *hdr);
+void GLMesh_LoadVertexBufferFloat (qmodel_t *m, const aliashdr_t *first);
 
 void Sky_Init (void);
 void Sky_ClearAll (void);

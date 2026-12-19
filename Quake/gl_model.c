@@ -26,12 +26,18 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "quakedef.h"
 
+#define MD3_IDENT		(('3'<<24)+('P'<<16)+('D'<<8)+'I')	// "IDP3"
+#define MD5_IDENT		(('V'<<24)+('5'<<16)+('D'<<8)+'M')	// "MD5V" from "MD5Version"
+
 static qmodel_t*	loadmodel;
 static char	loadname[32];	// for hunk tags
 
 static void Mod_LoadSpriteModel (qmodel_t *mod, void *buffer);
 static void Mod_LoadBrushModel (qmodel_t *mod, void *buffer);
 static void Mod_LoadAliasModel (qmodel_t *mod, void *buffer);
+static qboolean Mod_LoadEnhancedModel (qmodel_t *mod, const mdl_t *basemdl);
+static qboolean Mod_LoadMD3Model (qmodel_t *mod, const byte *buffer, size_t size, const char *fname, const mdl_t *basemdl);
+static qboolean Mod_LoadMD5MeshModel (qmodel_t *mod, const char *buffer, const char *fname, const mdl_t *basemdl);
 static qmodel_t *Mod_LoadModel (qmodel_t *mod, qboolean crash);
 
 static void Mod_Print (void);
@@ -39,6 +45,7 @@ static void Mod_Print (void);
 static cvar_t	external_ents = {"external_ents", "1", CVAR_ARCHIVE};
 static cvar_t	external_vis = {"external_vis", "1", CVAR_ARCHIVE};
 static cvar_t	external_textures = {"external_textures", "1", CVAR_ARCHIVE};
+static cvar_t	r_enhancedmodels = {"r_enhancedmodels", "1", CVAR_ARCHIVE};	// use MD3 or MD5 models instead of MDL, if available
 
 static byte	*mod_novis;
 static int	mod_novis_capacity;
@@ -64,6 +71,7 @@ void Mod_Init (void)
 	Cvar_RegisterVariable (&external_vis);
 	Cvar_RegisterVariable (&external_ents);
 	Cvar_RegisterVariable (&external_textures);
+	Cvar_RegisterVariable (&r_enhancedmodels);
 
 	Cmd_AddCommand ("mcache", Mod_Print);
 
@@ -390,6 +398,22 @@ static qmodel_t *Mod_LoadModel (qmodel_t *mod, qboolean crash)
 
 	case IDSPRITEHEADER:
 		Mod_LoadSpriteModel (mod, buf);
+		break;
+
+	case MD3_IDENT:
+		if (!Mod_LoadMD3Model (mod, buf, com_filesize, mod->name, NULL))
+		{
+			mod->needload = true;
+			Host_Error ("Mod_LoadModel: %s is not a valid MD3 model", mod->name);
+		}
+		break;
+
+	case MD5_IDENT:
+		if (!Mod_LoadMD5MeshModel (mod, (const char *)buf, mod->name, NULL))
+		{
+			mod->needload = true;
+			Host_Error ("Mod_LoadModel: %s is not a valid MD5 model", mod->name);
+		}
 		break;
 
 	default:
@@ -3088,6 +3112,1301 @@ void Mod_SetExtraFlags (qmodel_t *mod)
 }
 
 /*
+==============================================================================
+
+MD3 AND MD5 MODELS
+
+Both formats are converted to the same representation: a chain of surfaces,
+each having float vertices for every pose and an index list, so that they
+are drawn without anything beyond OpenGL 2.1 features.
+MD5 animations are baked into per-frame vertices at load time.
+
+==============================================================================
+*/
+
+#define MD3_VERSION		15
+#define MD3_MAX_SURFACES	32
+#define MD3_XYZ_SCALE		(1.0f / 64.0f)
+#define ALT_MAX_VERTS		65535
+
+typedef struct
+{
+	int		ident;
+	int		version;
+	char	name[MAX_QPATH];
+	int		flags;
+	int		numFrames;
+	int		numTags;
+	int		numSurfaces;
+	int		numSkins;
+	int		ofsFrames;
+	int		ofsTags;
+	int		ofsSurfaces;
+	int		ofsEof;
+} md3Header_t;
+
+typedef struct
+{
+	float	mins[3];
+	float	maxs[3];
+	float	origin[3];
+	float	radius;
+	char	name[16];
+} md3Frame_t;
+
+typedef struct
+{
+	int		ident;
+	char	name[MAX_QPATH];
+	int		flags;
+	int		numFrames;
+	int		numShaders;
+	int		numVerts;
+	int		numTriangles;
+	int		ofsTriangles;
+	int		ofsShaders;
+	int		ofsSt;
+	int		ofsXyzNormal;
+	int		ofsEnd;
+} md3Surface_t;
+
+typedef struct
+{
+	char	name[MAX_QPATH];
+	int		index;
+} md3Shader_t;
+
+typedef struct
+{
+	short	xyz[3];
+	short	normal;
+} md3Vertex_t;
+
+// intermediate representation of a surface of MD3 or MD5 model
+typedef struct
+{
+	char			name[MAX_QPATH];
+	char			skinbases[2][MAX_QPATH];	// names for searching skin images, in order of preference
+	int				numskinbases;
+	int				numverts;
+	int				numtris;
+	float			*st;		// numverts * 2
+	unsigned short	*indexes;	// numtris * 3
+	meshxyzf_t		*poses;		// numposes * numverts
+} altsurf_t;
+
+static void Mod_FreeAltSurfaces (altsurf_t *surfs, int numsurfs)
+{
+	int i;
+
+	if (!surfs)
+		return;
+
+	for (i = 0; i < numsurfs; i++)
+	{
+		free (surfs[i].st);
+		free (surfs[i].indexes);
+		free (surfs[i].poses);
+	}
+	free (surfs);
+}
+
+static qboolean Mod_AltRangeValid (size_t file_size, long long offset, long long count, size_t elem_size)
+{
+	if (offset < 0 || count < 0 || count > (long long)file_size)
+		return false;
+	return (unsigned long long)offset + (unsigned long long)count * elem_size <= file_size;
+}
+
+static void Mod_EncodeNormal (const float n[3], signed char out[4])
+{
+	float len = sqrt (n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+	int i;
+
+	if (len > 0.f)
+	{
+		for (i = 0; i < 3; i++)
+			out[i] = (signed char) CLAMP (-127, (int) floor (n[i] / len * 127.f + 0.5f), 127);
+	}
+	else
+	{
+		out[0] = out[1] = 0;
+		out[2] = 127;
+	}
+	out[3] = 0;
+}
+
+/*
+=================
+Mod_LoadAltSkinFrame
+
+Loads an external image with optional glow/luma image for a skin frame
+=================
+*/
+static qboolean Mod_LoadAltSkinFrame (qmodel_t *mod, aliashdr_t *hdr, int skin, int frame, const char *name)
+{
+	char		glowname[MAX_QPATH];
+	byte		*data;
+	int			width, height;
+	int			mark = Hunk_LowMark ();
+
+	data = Image_LoadImage (name, &width, &height);
+	if (!data)
+	{
+		Hunk_FreeToLowMark (mark);
+		return false;
+	}
+
+	hdr->gltextures[skin][frame] = TexMgr_LoadImage (mod, name, width, height,
+		SRC_RGBA, data, name, 0, TEXPREF_MIPMAP | TEXPREF_ALPHA);
+	hdr->fbtextures[skin][frame] = NULL;
+	Hunk_FreeToLowMark (mark);
+
+	q_snprintf (glowname, sizeof(glowname), "%s_glow", name);
+	data = Image_LoadImage (glowname, &width, &height);
+	if (!data)
+	{
+		q_snprintf (glowname, sizeof(glowname), "%s_luma", name);
+		data = Image_LoadImage (glowname, &width, &height);
+	}
+	if (data)
+		hdr->fbtextures[skin][frame] = TexMgr_LoadImage (mod, glowname, width, height,
+			SRC_RGBA, data, glowname, 0, TEXPREF_MIPMAP);
+	Hunk_FreeToLowMark (mark);
+
+	return true;
+}
+
+/*
+=================
+Mod_LoadAltSkins
+
+Looks for skins as "<base>_<skin>_<frame>" with two digits for each number,
+or as "<base>" for a single skin.
+=================
+*/
+static void Mod_LoadAltSkins (qmodel_t *mod, aliashdr_t *hdr, const altsurf_t *surf)
+{
+	char		name[MAX_QPATH];
+	const char	*base = NULL;
+	int			i, skin, frame, j;
+
+	hdr->numskins = 0;
+
+	for (i = 0; i < surf->numskinbases && !base; i++)
+	{
+		q_snprintf (name, sizeof(name), "%s_%02u_%02u", surf->skinbases[i], 0u, 0u);
+		if (Mod_LoadAltSkinFrame (mod, hdr, 0, 0, name))
+			base = surf->skinbases[i];
+	}
+
+	if (base)
+	{
+		for (skin = 0; skin < MAX_SKINS; skin++)
+		{
+			for (frame = 0; frame < 4; frame++)
+			{
+				if (skin || frame)
+				{
+					q_snprintf (name, sizeof(name), "%s_%02u_%02u", base, skin, frame);
+					if (!Mod_LoadAltSkinFrame (mod, hdr, skin, frame, name))
+						break;
+				}
+			}
+
+			if (!frame)
+				break;
+
+			for (j = frame; j < 4; j++)
+			{
+				hdr->gltextures[skin][j] = hdr->gltextures[skin][j % frame];
+				hdr->fbtextures[skin][j] = hdr->fbtextures[skin][j % frame];
+			}
+			hdr->numskins = skin + 1;
+		}
+	}
+	else
+	{
+		for (i = 0; i < surf->numskinbases; i++)
+		{
+			if (Mod_LoadAltSkinFrame (mod, hdr, 0, 0, surf->skinbases[i]))
+			{
+				for (j = 1; j < 4; j++)
+				{
+					hdr->gltextures[0][j] = hdr->gltextures[0][0];
+					hdr->fbtextures[0][j] = hdr->fbtextures[0][0];
+				}
+				hdr->numskins = 1;
+				break;
+			}
+		}
+	}
+
+	if (!hdr->numskins)
+	{
+		Con_DPrintf ("%s: no skin found for surface '%s'\n", mod->name, surf->name);
+		for (j = 0; j < 4; j++)
+		{
+			hdr->gltextures[0][j] = r_notexture_mip->gltexture;
+			hdr->fbtextures[0][j] = NULL;
+		}
+		hdr->numskins = 1;
+		hdr->skinwidth = hdr->skinheight = 64;
+	}
+	else
+	{
+		hdr->skinwidth = hdr->gltextures[0][0]->width;
+		hdr->skinheight = hdr->gltextures[0][0]->height;
+	}
+}
+
+/*
+=================
+Mod_FinishFloatModel
+
+Moves the intermediate representation to the cache, uploads it to GPU.
+Takes the ownership of surfs.
+=================
+*/
+static void Mod_FinishFloatModel (qmodel_t *mod, const mdl_t *basemdl, altsurf_t *surfs, int numsurfs,
+	int numposes, const char (*framenames)[16])
+{
+	aliashdr_t	**hdrs, *hdr;
+	const size_t hdrsize = sizeof(aliashdr_t) + (numposes - 1) * sizeof(maliasframedesc_t);
+	int			start, end, total;
+	int			vboofs = 0, indexofs = 0;
+	int			s, f, i, j;
+	float		dist, radius = 0.f, yawradius = 0.f;
+
+	start = Hunk_LowMark ();
+	hdrs = (aliashdr_t **) calloc (numsurfs, sizeof(*hdrs));
+	if (!hdrs)
+		Sys_Error ("Mod_FinishFloatModel: out of memory");
+
+	for (s = 0; s < numsurfs; s++)
+	{
+		altsurf_t		*surf = &surfs[s];
+		aliasmesh_t		*desc;
+		unsigned short	*indexes;
+		meshxyzf_t		*poses;
+
+		hdr = hdrs[s] = (aliashdr_t *) Hunk_AllocName ((int)hdrsize, loadname);
+		desc = (aliasmesh_t *) Hunk_AllocName (surf->numverts * sizeof(*desc), loadname);
+		indexes = (unsigned short *) Hunk_AllocName (surf->numtris * 3 * sizeof(*indexes), loadname);
+		poses = (meshxyzf_t *) Hunk_AllocName (numposes * surf->numverts * sizeof(*poses), loadname);
+
+		for (i = 0; i < surf->numverts; i++)
+		{
+			desc[i].st[0] = surf->st[i*2 + 0];
+			desc[i].st[1] = surf->st[i*2 + 1];
+			desc[i].vertindex = i;
+		}
+		memcpy (indexes, surf->indexes, surf->numtris * 3 * sizeof(*indexes));
+		memcpy (poses, surf->poses, numposes * surf->numverts * sizeof(*poses));
+
+		hdr->ident = IDPOLYHEADER;
+		hdr->version = ALIAS_VERSION;
+		hdr->poseverttype = PV_FLOAT;
+		hdr->numframes = numposes;
+		hdr->numposes = numposes;
+		hdr->numverts = hdr->numverts_vbo = surf->numverts;
+		hdr->numtris = surf->numtris;
+		hdr->numindexes = surf->numtris * 3;
+		hdr->scale[0] = hdr->scale[1] = hdr->scale[2] = 1.f;
+		hdr->meshdesc = (byte *)desc - (byte *)hdr;
+		hdr->indexes = (byte *)indexes - (byte *)hdr;
+		hdr->vertexes = (byte *)poses - (byte *)hdr;
+
+		hdr->vboxyzofs = vboofs;
+		vboofs += numposes * surf->numverts * sizeof(meshxyzf_t);
+		hdr->vbostofs = vboofs;
+		vboofs += surf->numverts * sizeof(meshst_t);
+		hdr->vboindexofs = indexofs;
+		indexofs += hdr->numindexes * sizeof(unsigned short);
+
+		for (f = 0; f < numposes; f++)
+		{
+			hdr->frames[f].firstpose = f;
+			hdr->frames[f].numposes = 1;
+			hdr->frames[f].interval = 0.1f;
+			if (framenames)
+				q_strlcpy (hdr->frames[f].name, framenames[f], sizeof(hdr->frames[f].name));
+			else
+				q_snprintf (hdr->frames[f].name, sizeof(hdr->frames[f].name), "frame%i", f);
+		}
+
+		if (basemdl)
+		{
+			hdr->boundingradius = LittleFloat (basemdl->boundingradius);
+			hdr->size = LittleFloat (basemdl->size) * ALIAS_BASE_SIZE_RATIO;
+			for (i = 0; i < 3; i++)
+				hdr->eyeposition[i] = LittleFloat (basemdl->eyeposition[i]);
+		}
+	}
+
+	for (s = 0; s + 1 < numsurfs; s++)
+		hdrs[s]->nextsurface = (byte *)hdrs[s + 1] - (byte *)hdrs[s];
+
+	mod->type = mod_alias;
+	mod->numframes = numposes;
+	mod->synctype = basemdl ? (synctype_t) LittleLong (basemdl->synctype) : ST_SYNC;
+
+	// skins use temporary hunk memory for loading images, so they go after all the data is allocated
+	for (s = 0; s < numsurfs; s++)
+		Mod_LoadAltSkins (mod, hdrs[s], &surfs[s]);
+
+	Mod_SetExtraFlags (mod);
+
+	// bounds
+	for (i = 0; i < 3; i++)
+	{
+		mod->mins[i] = FLT_MAX;
+		mod->maxs[i] = -FLT_MAX;
+	}
+	for (s = 0; s < numsurfs; s++)
+	{
+		const meshxyzf_t *poses = (const meshxyzf_t *) ((const byte *)hdrs[s] + hdrs[s]->vertexes);
+
+		for (i = 0; i < numposes * hdrs[s]->numverts; i++)
+		{
+			const float *v = poses[i].xyz;
+
+			for (j = 0; j < 3; j++)
+			{
+				mod->mins[j] = q_min (mod->mins[j], v[j]);
+				mod->maxs[j] = q_max (mod->maxs[j], v[j]);
+			}
+			dist = v[0] * v[0] + v[1] * v[1];
+			yawradius = q_max (yawradius, dist);
+			dist += v[2] * v[2];
+			radius = q_max (radius, dist);
+		}
+	}
+	radius = sqrt (radius);
+	yawradius = sqrt (yawradius);
+	for (i = 0; i < 3; i++)
+	{
+		mod->rmins[i] = -radius;
+		mod->rmaxs[i] = radius;
+	}
+	mod->ymins[0] = mod->ymins[1] = -yawradius;
+	mod->ymaxs[0] = mod->ymaxs[1] = yawradius;
+	mod->ymins[2] = mod->mins[2];
+	mod->ymaxs[2] = mod->maxs[2];
+	if (!basemdl)
+		hdrs[0]->boundingradius = radius;
+
+	GLMesh_LoadVertexBufferFloat (mod, hdrs[0]);
+
+	end = Hunk_LowMark ();
+	total = end - start;
+
+	Cache_Alloc (&mod->cache, total, loadname);
+	if (mod->cache.data)
+		memcpy (mod->cache.data, hdrs[0], total);
+
+	free (hdrs);
+	Mod_FreeAltSurfaces (surfs, numsurfs);
+	Hunk_FreeToLowMark (start);
+}
+
+/*
+=================
+Mod_LoadMD3Model
+
+Loads MD3 model from a buffer of the given size.
+Returns false if the model is invalid.
+=================
+*/
+static qboolean Mod_LoadMD3Model (qmodel_t *mod, const byte *buffer, size_t size, const char *fname, const mdl_t *basemdl)
+{
+	const md3Header_t	*header = (const md3Header_t *) buffer;
+	altsurf_t			*surfs = NULL;
+	char				(*framenames)[16] = NULL;
+	char				basepath[MAX_QPATH];
+	int					numframes, numsurfs, ofs, i, s;
+
+	if (size < sizeof(md3Header_t) || LittleLong (header->ident) != MD3_IDENT)
+	{
+		Con_Warning ("%s is not a MD3 file\n", fname);
+		return false;
+	}
+	if (LittleLong (header->version) != MD3_VERSION)
+	{
+		Con_Warning ("%s has wrong version number (%i should be %i)\n", fname, LittleLong (header->version), MD3_VERSION);
+		return false;
+	}
+
+	numframes = LittleLong (header->numFrames);
+	numsurfs = LittleLong (header->numSurfaces);
+	ofs = LittleLong (header->ofsSurfaces);
+
+	if (numframes < 1 || numframes > MAXALIASFRAMES)
+	{
+		Con_Warning ("%s has invalid number of frames: %i\n", fname, numframes);
+		return false;
+	}
+	if (numsurfs < 1 || numsurfs > MD3_MAX_SURFACES)
+	{
+		Con_Warning ("%s has invalid number of surfaces: %i\n", fname, numsurfs);
+		return false;
+	}
+	if (!Mod_AltRangeValid (size, LittleLong (header->ofsFrames), numframes, sizeof(md3Frame_t)))
+	{
+		Con_Warning ("%s has invalid frames data\n", fname);
+		return false;
+	}
+
+	COM_StripExtension (fname, basepath, sizeof(basepath));
+
+	surfs = (altsurf_t *) calloc (numsurfs, sizeof(*surfs));
+	framenames = (char (*)[16]) calloc (numframes, sizeof(*framenames));
+	if (!surfs || !framenames)
+		Sys_Error ("Mod_LoadMD3Model: out of memory");
+
+	{
+		const md3Frame_t *frames = (const md3Frame_t *) (buffer + LittleLong (header->ofsFrames));
+		for (i = 0; i < numframes; i++)
+			q_strlcpy (framenames[i], frames[i].name, sizeof(framenames[i]));
+	}
+
+	for (s = 0; s < numsurfs; s++)
+	{
+		const md3Surface_t	*in = (const md3Surface_t *) (buffer + ofs);
+		const int			*tris;
+		const float			*sts;
+		const md3Vertex_t	*verts;
+		altsurf_t			*out = &surfs[s];
+		int					numverts, numtris, ofstris, ofsst, ofsxyz, ofsshaders, numshaders, ofsend;
+		int					f, v;
+
+		if (!Mod_AltRangeValid (size, ofs, 1, sizeof(md3Surface_t)) || LittleLong (in->ident) != MD3_IDENT)
+		{
+			Con_Warning ("%s has invalid surface %i\n", fname, s);
+			goto error;
+		}
+
+		numverts = LittleLong (in->numVerts);
+		numtris = LittleLong (in->numTriangles);
+		numshaders = LittleLong (in->numShaders);
+		ofstris = LittleLong (in->ofsTriangles);
+		ofsst = LittleLong (in->ofsSt);
+		ofsxyz = LittleLong (in->ofsXyzNormal);
+		ofsshaders = LittleLong (in->ofsShaders);
+		ofsend = LittleLong (in->ofsEnd);
+
+		if (LittleLong (in->numFrames) != numframes || numverts < 3 || numverts > ALT_MAX_VERTS || numtris < 1 ||
+			numtris > ALT_MAX_VERTS * 2 || ofsend <= 0 ||
+			!Mod_AltRangeValid (size, ofs + (long long)ofstris, numtris, sizeof(int) * 3) ||
+			!Mod_AltRangeValid (size, ofs + (long long)ofsst, numverts, sizeof(float) * 2) ||
+			!Mod_AltRangeValid (size, ofs + (long long)ofsxyz, (long long)numverts * numframes, sizeof(md3Vertex_t)) ||
+			!Mod_AltRangeValid (size, ofs + (long long)ofsend, 0, 1))
+		{
+			Con_Warning ("%s has invalid data in surface %i\n", fname, s);
+			goto error;
+		}
+
+		q_strlcpy (out->name, in->name, sizeof(out->name));
+		out->numverts = numverts;
+		out->numtris = numtris;
+		out->st = (float *) malloc (numverts * 2 * sizeof(float));
+		out->indexes = (unsigned short *) malloc (numtris * 3 * sizeof(unsigned short));
+		out->poses = (meshxyzf_t *) malloc ((size_t)numframes * numverts * sizeof(meshxyzf_t));
+		if (!out->st || !out->indexes || !out->poses)
+			Sys_Error ("Mod_LoadMD3Model: out of memory");
+
+		tris = (const int *) ((const byte *)in + ofstris);
+		sts = (const float *) ((const byte *)in + ofsst);
+		verts = (const md3Vertex_t *) ((const byte *)in + ofsxyz);
+
+		for (i = 0; i < numtris * 3; i++)
+		{
+			int idx = LittleLong (tris[i]);
+			if (idx < 0 || idx >= numverts)
+			{
+				Con_Warning ("%s has invalid vertex index in surface %i\n", fname, s);
+				goto error;
+			}
+			out->indexes[i] = idx;
+		}
+
+		for (i = 0; i < numverts * 2; i++)
+			out->st[i] = LittleFloat (sts[i]);
+
+		for (f = 0; f < numframes; f++)
+		{
+			for (v = 0; v < numverts; v++)
+			{
+				const md3Vertex_t *iv = &verts[f * numverts + v];
+				meshxyzf_t *ov = &out->poses[f * numverts + v];
+				unsigned int latlong = (unsigned short) LittleShort (iv->normal);
+				float lat = (latlong >> 8) * (M_PI / 128.0);
+				float lng = (latlong & 255) * (M_PI / 128.0);
+				float normal[3];
+
+				ov->xyz[0] = LittleShort (iv->xyz[0]) * MD3_XYZ_SCALE;
+				ov->xyz[1] = LittleShort (iv->xyz[1]) * MD3_XYZ_SCALE;
+				ov->xyz[2] = LittleShort (iv->xyz[2]) * MD3_XYZ_SCALE;
+
+				normal[0] = cos (lat) * sin (lng);
+				normal[1] = sin (lat) * sin (lng);
+				normal[2] = cos (lng);
+				Mod_EncodeNormal (normal, ov->normal);
+			}
+		}
+
+		out->numskinbases = 0;
+		if (numshaders > 0 && Mod_AltRangeValid (size, ofs + (long long)ofsshaders, numshaders, sizeof(md3Shader_t)))
+		{
+			const md3Shader_t *shader = (const md3Shader_t *) ((const byte *)in + ofsshaders);
+			if (shader->name[0])
+			{
+				COM_StripExtension (shader->name, out->skinbases[out->numskinbases], sizeof(out->skinbases[0]));
+				out->numskinbases++;
+			}
+		}
+		if (out->name[0] && numsurfs > 1)
+			q_snprintf (out->skinbases[out->numskinbases++], sizeof(out->skinbases[0]), "%s_%s", basepath, out->name);
+		if (out->numskinbases < 2)
+			q_strlcpy (out->skinbases[out->numskinbases++], basepath, sizeof(out->skinbases[0]));
+
+		ofs += ofsend;
+	}
+
+	Mod_FinishFloatModel (mod, basemdl, surfs, numsurfs, numframes, (const char (*)[16])framenames);
+	free (framenames);
+	return true;
+
+error:
+	free (framenames);
+	Mod_FreeAltSurfaces (surfs, numsurfs);
+	return false;
+}
+
+/*
+==============================================================================
+
+MD5 loading, only the subset used by Quake ports, i.e. skeletal data is baked
+into vertices of every frame.
+
+md5mesh: joints (bind pose) and meshes made of weighted vertices
+md5anim: per-frame joint transforms relative to their parents
+
+==============================================================================
+*/
+
+typedef struct
+{
+	const char	*data;
+	qboolean	error;
+	const char	*fname;
+} md5parser_t;
+
+typedef struct
+{
+	char	name[MAX_QPATH];
+	int		parent;
+	float	pos[3];
+	float	quat[4];	// x, y, z, w
+} md5joint_t;
+
+typedef struct
+{
+	int		firstweight;
+	int		numweights;
+} md5vert_t;
+
+typedef struct
+{
+	int		joint;
+	float	bias;
+	float	pos[3];
+} md5weight_t;
+
+static const char *MD5_Next (md5parser_t *p)
+{
+	if (p->data)
+		p->data = COM_Parse (p->data);
+
+	if (!p->data)
+	{
+		p->error = true;
+		com_token[0] = '\0';
+	}
+
+	return com_token;
+}
+
+static void MD5_Expect (md5parser_t *p, const char *expected)
+{
+	MD5_Next (p);
+
+	if (!p->error && strcmp (com_token, expected))
+	{
+		Con_Warning ("%s: expected \"%s\", found \"%s\"\n", p->fname, expected, com_token);
+		p->error = true;
+	}
+}
+
+static int MD5_Int (md5parser_t *p)
+{
+	return atoi (MD5_Next (p));
+}
+
+static float MD5_Float (md5parser_t *p)
+{
+	return (float) atof (MD5_Next (p));
+}
+
+static void MD5_Vec3 (md5parser_t *p, float v[3])
+{
+	MD5_Expect (p, "(");
+	v[0] = MD5_Float (p);
+	v[1] = MD5_Float (p);
+	v[2] = MD5_Float (p);
+	MD5_Expect (p, ")");
+}
+
+// reads (x y z) of unit quaternion, w is always negative
+static void MD5_Quat (md5parser_t *p, float q[4])
+{
+	float w;
+
+	MD5_Vec3 (p, q);
+	w = 1.f - (q[0]*q[0] + q[1]*q[1] + q[2]*q[2]);
+	q[3] = w > 0.f ? -sqrt (w) : 0.f;
+}
+
+static void MD5_QuatMultiply (const float a[4], const float b[4], float out[4])
+{
+	float len;
+
+	out[0] = a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1];
+	out[1] = a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0];
+	out[2] = a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3];
+	out[3] = a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2];
+
+	len = sqrt (out[0]*out[0] + out[1]*out[1] + out[2]*out[2] + out[3]*out[3]);
+	if (len > 0.f)
+	{
+		out[0] /= len;
+		out[1] /= len;
+		out[2] /= len;
+		out[3] /= len;
+	}
+}
+
+static void MD5_QuatRotate (const float q[4], const float v[3], float out[3])
+{
+	float t[3];
+
+	t[0] = 2.f * (q[1]*v[2] - q[2]*v[1]);
+	t[1] = 2.f * (q[2]*v[0] - q[0]*v[2]);
+	t[2] = 2.f * (q[0]*v[1] - q[1]*v[0]);
+
+	out[0] = v[0] + q[3]*t[0] + (q[1]*t[2] - q[2]*t[1]);
+	out[1] = v[1] + q[3]*t[1] + (q[2]*t[0] - q[0]*t[2]);
+	out[2] = v[2] + q[3]*t[2] + (q[0]*t[1] - q[1]*t[0]);
+}
+
+static const float *md5_weld_positions;
+
+static int MD5_CompareWeldPositions (const void *a, const void *b)
+{
+	const float *va = md5_weld_positions + *(const int *)a * 3;
+	const float *vb = md5_weld_positions + *(const int *)b * 3;
+	int i;
+
+	for (i = 0; i < 3; i++)
+	{
+		if (va[i] < vb[i])
+			return -1;
+		if (va[i] > vb[i])
+			return 1;
+	}
+
+	return *(const int *)a - *(const int *)b;
+}
+
+/*
+=================
+MD5_BuildWeldMap
+
+Vertices at the same position share normals to hide seams between texture coordinates
+=================
+*/
+static int *MD5_BuildWeldMap (const float *positions, int numverts)
+{
+	int *weld = (int *) malloc (numverts * sizeof(int));
+	int *order = (int *) malloc (numverts * sizeof(int));
+	int i, first = 0;
+
+	if (!weld || !order)
+		Sys_Error ("MD5_BuildWeldMap: out of memory");
+
+	for (i = 0; i < numverts; i++)
+		order[i] = i;
+
+	md5_weld_positions = positions;
+	qsort (order, numverts, sizeof(int), MD5_CompareWeldPositions);
+
+	for (i = 0; i < numverts; i++)
+	{
+		const float *v = positions + order[i] * 3;
+		const float *f = positions + order[first] * 3;
+
+		if (v[0] != f[0] || v[1] != f[1] || v[2] != f[2])
+			first = i;
+		weld[order[i]] = order[first];
+	}
+
+	free (order);
+	return weld;
+}
+
+/*
+=================
+MD5_ComputePositions
+
+Computes vertex positions of a surface for the given joints
+=================
+*/
+static void MD5_ComputePositions (const md5joint_t *joints, const md5vert_t *verts, const md5weight_t *weights,
+	int numverts, float *positions)
+{
+	int i;
+
+	for (i = 0; i < numverts; i++)
+	{
+		const md5weight_t *w = weights + verts[i].firstweight;
+		float *pos = positions + i * 3;
+		int j;
+
+		pos[0] = pos[1] = pos[2] = 0.f;
+
+		for (j = 0; j < verts[i].numweights; j++, w++)
+		{
+			const md5joint_t *joint = &joints[w->joint];
+			float rotated[3];
+
+			MD5_QuatRotate (joint->quat, w->pos, rotated);
+			pos[0] += (joint->pos[0] + rotated[0]) * w->bias;
+			pos[1] += (joint->pos[1] + rotated[1]) * w->bias;
+			pos[2] += (joint->pos[2] + rotated[2]) * w->bias;
+		}
+	}
+}
+
+/*
+=================
+MD5_ComputeNormals
+
+MD5 has no normals, so they are made from triangles
+=================
+*/
+static void MD5_ComputeNormals (const altsurf_t *surf, const float *positions, const int *weld, float *normals, meshxyzf_t *out)
+{
+	int i, t;
+
+	memset (normals, 0, surf->numverts * 3 * sizeof(float));
+
+	for (t = 0; t < surf->numtris; t++)
+	{
+		const unsigned short *idx = surf->indexes + t * 3;
+		const int i0 = weld[idx[0]], i1 = weld[idx[1]], i2 = weld[idx[2]];
+		float d1[3], d2[3], n[3];
+
+		VectorSubtract (positions + i1 * 3, positions + i0 * 3, d1);
+		VectorSubtract (positions + i2 * 3, positions + i0 * 3, d2);
+		CrossProduct (d2, d1, n);
+
+		VectorAdd (normals + i0 * 3, n, normals + i0 * 3);
+		VectorAdd (normals + i1 * 3, n, normals + i1 * 3);
+		VectorAdd (normals + i2 * 3, n, normals + i2 * 3);
+	}
+
+	for (i = 0; i < surf->numverts; i++)
+	{
+		memcpy (out[i].xyz, positions + i * 3, sizeof(out[i].xyz));
+		Mod_EncodeNormal (normals + weld[i] * 3, out[i].normal);
+	}
+}
+
+/*
+=================
+MD5_LoadAnim
+
+Loads absolute joint transforms of all frames. Returns NULL if there is no suitable animation.
+=================
+*/
+static md5joint_t *MD5_LoadAnim (const char *path, const md5joint_t *bind, int numjoints, int *numframes_out)
+{
+	typedef struct { int flags; int start; } md5animjoint_t;
+
+	md5parser_t		parser, *p = &parser;
+	byte			*file;
+	md5joint_t		*frames = NULL, *base = NULL;
+	md5animjoint_t	*hier = NULL;
+	float			*raw = NULL;
+	int				numframes, numcomponents, i, j, f;
+
+	if (!COM_FileExists (path, NULL))
+		return NULL;
+
+	file = COM_LoadMallocFile (path, NULL);
+	if (!file)
+		return NULL;
+
+	parser.data = (const char *) file;
+	parser.error = false;
+	parser.fname = path;
+
+	MD5_Expect (p, "MD5Version");
+	MD5_Expect (p, "10");
+	MD5_Next (p);
+	if (!strcmp (com_token, "commandline"))
+	{
+		MD5_Next (p);
+		MD5_Expect (p, "numFrames");
+	}
+	else if (strcmp (com_token, "numFrames"))
+		goto error;
+	numframes = MD5_Int (p);
+	MD5_Expect (p, "numJoints");
+	if (MD5_Int (p) != numjoints)
+	{
+		Con_Warning ("%s: number of joints doesn't match the mesh\n", path);
+		goto error;
+	}
+	MD5_Expect (p, "frameRate");
+	MD5_Next (p);
+	MD5_Expect (p, "numAnimatedComponents");
+	numcomponents = MD5_Int (p);
+
+	if (p->error || numframes < 1 || numframes > MAXALIASFRAMES || numcomponents < 0 || numcomponents > numjoints * 6)
+		goto error;
+
+	frames = (md5joint_t *) malloc ((size_t)numframes * numjoints * sizeof(*frames));
+	base = (md5joint_t *) malloc (numjoints * sizeof(*base));
+	hier = (md5animjoint_t *) malloc (numjoints * sizeof(*hier));
+	raw = (float *) malloc ((numcomponents + 1) * sizeof(*raw));
+	if (!frames || !base || !hier || !raw)
+		Sys_Error ("MD5_LoadAnim: out of memory");
+
+	MD5_Expect (p, "hierarchy");
+	MD5_Expect (p, "{");
+	for (j = 0; j < numjoints && !p->error; j++)
+	{
+		MD5_Next (p);
+		if (strcmp (com_token, bind[j].name) || MD5_Int (p) != bind[j].parent)
+		{
+			Con_Warning ("%s: joint %i doesn't match the mesh\n", path, j);
+			goto error;
+		}
+		hier[j].flags = MD5_Int (p);
+		hier[j].start = MD5_Int (p);
+		if (hier[j].start < 0 || hier[j].start > numcomponents)
+			goto error;
+	}
+	MD5_Expect (p, "}");
+
+	MD5_Expect (p, "bounds");
+	MD5_Expect (p, "{");
+	for (f = 0; f < numframes && !p->error; f++)
+	{
+		float dummy[3];
+		MD5_Vec3 (p, dummy);
+		MD5_Vec3 (p, dummy);
+	}
+	MD5_Expect (p, "}");
+
+	MD5_Expect (p, "baseframe");
+	MD5_Expect (p, "{");
+	for (j = 0; j < numjoints && !p->error; j++)
+	{
+		MD5_Vec3 (p, base[j].pos);
+		MD5_Quat (p, base[j].quat);
+	}
+	MD5_Expect (p, "}");
+
+	for (f = 0; f < numframes && !p->error; f++)
+	{
+		MD5_Expect (p, "frame");
+		if (MD5_Int (p) != f)
+		{
+			Con_Warning ("%s: frames are out of order\n", path);
+			goto error;
+		}
+		MD5_Expect (p, "{");
+		for (i = 0; i < numcomponents; i++)
+			raw[i] = MD5_Float (p);
+		MD5_Expect (p, "}");
+		if (p->error)
+			break;
+
+		for (j = 0; j < numjoints; j++)
+		{
+			md5joint_t local = base[j];
+			const float *r = raw + hier[j].start;
+			md5joint_t *out = &frames[f * numjoints + j];
+			int c = 0;
+
+			if (hier[j].flags & 1)	local.pos[0] = r[c++];
+			if (hier[j].flags & 2)	local.pos[1] = r[c++];
+			if (hier[j].flags & 4)	local.pos[2] = r[c++];
+			if (hier[j].flags & 8)	local.quat[0] = r[c++];
+			if (hier[j].flags & 16)	local.quat[1] = r[c++];
+			if (hier[j].flags & 32)	local.quat[2] = r[c++];
+
+			if (hier[j].start + c > numcomponents)
+				goto error;
+
+			if (hier[j].flags & (8 | 16 | 32))
+			{
+				float w = 1.f - (local.quat[0]*local.quat[0] + local.quat[1]*local.quat[1] + local.quat[2]*local.quat[2]);
+				local.quat[3] = w > 0.f ? -sqrt (w) : 0.f;
+			}
+
+			*out = bind[j];
+			if (bind[j].parent < 0)
+			{
+				VectorCopy (local.pos, out->pos);
+				memcpy (out->quat, local.quat, sizeof(out->quat));
+			}
+			else
+			{
+				const md5joint_t *parent = &frames[f * numjoints + bind[j].parent];
+				float rotated[3];
+
+				MD5_QuatRotate (parent->quat, local.pos, rotated);
+				VectorAdd (parent->pos, rotated, out->pos);
+				MD5_QuatMultiply (parent->quat, local.quat, out->quat);
+			}
+		}
+	}
+
+	if (p->error)
+		goto error;
+
+	free (base);
+	free (hier);
+	free (raw);
+	free (file);
+	*numframes_out = numframes;
+	return frames;
+
+error:
+	Con_Warning ("%s is invalid, ignoring it\n", path);
+	free (frames);
+	free (base);
+	free (hier);
+	free (raw);
+	free (file);
+	return NULL;
+}
+
+/*
+=================
+Mod_LoadMD5MeshModel
+
+Loads MD5 mesh from a null-terminated buffer together with its animation.
+Returns false if the model is invalid.
+=================
+*/
+static qboolean Mod_LoadMD5MeshModel (qmodel_t *mod, const char *buffer, const char *fname, const mdl_t *basemdl)
+{
+	md5parser_t		parser, *p = &parser;
+	altsurf_t		*surfs = NULL;
+	md5joint_t		*joints = NULL, *frames = NULL;
+	md5vert_t		*verts = NULL;
+	md5weight_t		*weights = NULL;
+	char			path[MAX_QPATH], dir[MAX_QPATH], *slash;
+	int				numjoints, nummeshes, numframes = 1;
+	int				i, j, s, f;
+
+	parser.data = buffer;
+	parser.error = false;
+	parser.fname = fname;
+
+	MD5_Expect (p, "MD5Version");
+	MD5_Expect (p, "10");
+	MD5_Next (p);
+	if (!strcmp (com_token, "commandline"))
+	{
+		MD5_Next (p);
+		MD5_Expect (p, "numJoints");
+	}
+	else if (strcmp (com_token, "numJoints"))
+	{
+		Con_Warning ("%s: unexpected \"%s\"\n", fname, com_token);
+		return false;
+	}
+	numjoints = MD5_Int (p);
+	MD5_Expect (p, "numMeshes");
+	nummeshes = MD5_Int (p);
+
+	if (p->error || numjoints < 1 || numjoints > 4096 || nummeshes < 1 || nummeshes > 256)
+	{
+		Con_Warning ("%s has invalid number of joints or meshes\n", fname);
+		return false;
+	}
+
+	joints = (md5joint_t *) calloc (numjoints, sizeof(*joints));
+	surfs = (altsurf_t *) calloc (nummeshes, sizeof(*surfs));
+	if (!joints || !surfs)
+		Sys_Error ("Mod_LoadMD5MeshModel: out of memory");
+
+	MD5_Expect (p, "joints");
+	MD5_Expect (p, "{");
+	for (j = 0; j < numjoints && !p->error; j++)
+	{
+		q_strlcpy (joints[j].name, MD5_Next (p), sizeof(joints[j].name));
+		joints[j].parent = MD5_Int (p);
+		if (joints[j].parent < -1 || joints[j].parent >= j)
+		{
+			Con_Warning ("%s: invalid parent of joint %i\n", fname, j);
+			goto error;
+		}
+		MD5_Vec3 (p, joints[j].pos);
+		MD5_Quat (p, joints[j].quat);
+	}
+	MD5_Expect (p, "}");
+
+	COM_StripExtension (fname, path, sizeof(path));
+	q_strlcat (path, ".md5anim", sizeof(path));
+	frames = MD5_LoadAnim (path, joints, numjoints, &numframes);
+	if (!frames)
+	{
+		frames = joints;
+		numframes = 1;
+	}
+
+	q_strlcpy (dir, fname, sizeof(dir));
+	slash = strrchr (dir, '/');
+	if (slash)
+		slash[1] = '\0';
+	else
+		dir[0] = '\0';
+
+	for (s = 0; s < nummeshes && !p->error; s++)
+	{
+		altsurf_t	*surf = &surfs[s];
+		int			numverts, numtris, numweights;
+		float		*positions = NULL, *normals = NULL, *bindpositions = NULL;
+		int			*weld = NULL;
+
+		MD5_Expect (p, "mesh");
+		MD5_Expect (p, "{");
+		MD5_Expect (p, "shader");
+		MD5_Next (p);
+		COM_StripExtension (com_token, surf->name, sizeof(surf->name));
+		q_snprintf (surf->skinbases[0], sizeof(surf->skinbases[0]), "%s%s", dir, surf->name);
+		q_strlcpy (surf->skinbases[1], surf->name, sizeof(surf->skinbases[1]));
+		surf->numskinbases = strchr (surf->name, '/') ? 2 : 1;
+
+		MD5_Expect (p, "numverts");
+		numverts = MD5_Int (p);
+		if (p->error || numverts < 3 || numverts > ALT_MAX_VERTS)
+		{
+			Con_Warning ("%s has invalid number of vertices\n", fname);
+			goto error;
+		}
+		surf->numverts = numverts;
+		verts = (md5vert_t *) calloc (numverts, sizeof(*verts));
+		surf->st = (float *) calloc (numverts * 2, sizeof(float));
+		if (!verts || !surf->st)
+			Sys_Error ("Mod_LoadMD5MeshModel: out of memory");
+
+		for (i = 0; i < numverts && !p->error; i++)
+		{
+			int idx;
+
+			MD5_Expect (p, "vert");
+			idx = MD5_Int (p);
+			if (idx != i)
+			{
+				Con_Warning ("%s: vertices are out of order\n", fname);
+				goto error;
+			}
+			MD5_Expect (p, "(");
+			surf->st[i * 2 + 0] = MD5_Float (p);
+			surf->st[i * 2 + 1] = MD5_Float (p);
+			MD5_Expect (p, ")");
+			verts[i].firstweight = MD5_Int (p);
+			verts[i].numweights = MD5_Int (p);
+		}
+
+		MD5_Expect (p, "numtris");
+		numtris = MD5_Int (p);
+		if (p->error || numtris < 1 || numtris > ALT_MAX_VERTS * 2)
+		{
+			Con_Warning ("%s has invalid number of triangles\n", fname);
+			goto error;
+		}
+		surf->numtris = numtris;
+		surf->indexes = (unsigned short *) calloc (numtris * 3, sizeof(unsigned short));
+		if (!surf->indexes)
+			Sys_Error ("Mod_LoadMD5MeshModel: out of memory");
+
+		for (i = 0; i < numtris && !p->error; i++)
+		{
+			MD5_Expect (p, "tri");
+			if (MD5_Int (p) != i)
+			{
+				Con_Warning ("%s: triangles are out of order\n", fname);
+				goto error;
+			}
+			for (j = 0; j < 3; j++)
+			{
+				int idx = MD5_Int (p);
+				if (idx < 0 || idx >= numverts)
+				{
+					Con_Warning ("%s: invalid vertex index %i\n", fname, idx);
+					goto error;
+				}
+				surf->indexes[i * 3 + j] = idx;
+			}
+		}
+
+		MD5_Expect (p, "numweights");
+		numweights = MD5_Int (p);
+		if (p->error || numweights < 1 || numweights > numverts * 64)
+		{
+			Con_Warning ("%s has invalid number of weights\n", fname);
+			goto error;
+		}
+		weights = (md5weight_t *) calloc (numweights, sizeof(*weights));
+		if (!weights)
+			Sys_Error ("Mod_LoadMD5MeshModel: out of memory");
+
+		for (i = 0; i < numweights && !p->error; i++)
+		{
+			MD5_Expect (p, "weight");
+			if (MD5_Int (p) != i)
+			{
+				Con_Warning ("%s: weights are out of order\n", fname);
+				goto error;
+			}
+			weights[i].joint = MD5_Int (p);
+			weights[i].bias = MD5_Float (p);
+			MD5_Vec3 (p, weights[i].pos);
+			if (weights[i].joint < 0 || weights[i].joint >= numjoints)
+			{
+				Con_Warning ("%s: invalid joint index %i\n", fname, weights[i].joint);
+				goto error;
+			}
+		}
+		MD5_Expect (p, "}");
+
+		for (i = 0; i < numverts; i++)
+		{
+			if (verts[i].firstweight < 0 || verts[i].numweights < 0 ||
+				verts[i].firstweight + verts[i].numweights > numweights)
+			{
+				Con_Warning ("%s: invalid weights of vertex %i\n", fname, i);
+				goto error;
+			}
+		}
+		if (p->error)
+			goto error;
+
+		surf->poses = (meshxyzf_t *) malloc ((size_t)numframes * numverts * sizeof(meshxyzf_t));
+		positions = (float *) malloc (numverts * 3 * sizeof(float));
+		bindpositions = (float *) malloc (numverts * 3 * sizeof(float));
+		normals = (float *) malloc (numverts * 3 * sizeof(float));
+		if (!surf->poses || !positions || !bindpositions || !normals)
+			Sys_Error ("Mod_LoadMD5MeshModel: out of memory");
+
+		// weld using the bind pose, which is the first frame if there is no animation
+		MD5_ComputePositions (joints, verts, weights, numverts, bindpositions);
+		weld = MD5_BuildWeldMap (bindpositions, numverts);
+		for (f = 0; f < numframes; f++)
+		{
+			MD5_ComputePositions (&frames[f * numjoints], verts, weights, numverts, positions);
+			MD5_ComputeNormals (surf, positions, weld, normals, surf->poses + (size_t)f * numverts);
+		}
+		free (weld);
+
+		free (positions);
+		free (bindpositions);
+		free (normals);
+		free (verts);
+		free (weights);
+		verts = NULL;
+		weights = NULL;
+	}
+
+	if (p->error)
+		goto error;
+
+	if (frames != joints)
+		free (joints);
+	Mod_FinishFloatModel (mod, basemdl, surfs, nummeshes, numframes, NULL);
+	free (frames);
+	return true;
+
+error:
+	free (verts);
+	free (weights);
+	if (frames && frames != joints)
+		free (frames);
+	free (joints);
+	Mod_FreeAltSurfaces (surfs, nummeshes);
+	return false;
+}
+
+/*
+=================
+Mod_LoadEnhancedModel
+
+Looks for MD3 or MD5 replacement of MDL model.
+Returns true if it was loaded.
+=================
+*/
+static qboolean Mod_LoadEnhancedModel (qmodel_t *mod, const mdl_t *basemdl)
+{
+	char			basepath[MAX_QPATH], path[MAX_QPATH];
+	unsigned int	path_id;
+	byte			*file;
+	size_t			size;
+	qboolean		loaded;
+
+	if (!r_enhancedmodels.value)
+		return false;
+
+	COM_StripExtension (mod->name, basepath, sizeof(basepath));
+
+	q_snprintf (path, sizeof(path), "%s.md3", basepath);
+	if (COM_FileExists (path, &path_id) && path_id >= mod->path_id)
+	{
+		file = COM_LoadMallocFile (path, NULL);
+		if (file)
+		{
+			size = com_filesize;
+			loaded = Mod_LoadMD3Model (mod, file, size, path, basemdl);
+			free (file);
+			if (loaded)
+				return true;
+		}
+	}
+
+	q_snprintf (path, sizeof(path), "%s.md5mesh", basepath);
+	if (COM_FileExists (path, &path_id) && path_id >= mod->path_id)
+	{
+		file = COM_LoadMallocFile (path, NULL);
+		if (file)
+		{
+			loaded = Mod_LoadMD5MeshModel (mod, (const char *)file, path, basemdl);
+			free (file);
+			if (loaded)
+				return true;
+		}
+	}
+
+	return false;
+}
+
+/*
 =================
 Mod_LoadAliasModel
 =================
@@ -3123,6 +4442,9 @@ static void Mod_LoadAliasModel (qmodel_t *mod, void *buffer)
 	pheader = (aliashdr_t *) Hunk_AllocName (size, loadname);
 
 	mod->flags = LittleLong (pinmodel->flags);
+
+	if (Mod_LoadEnhancedModel (mod, pinmodel))
+		return;
 
 //
 // endian-adjust and copy the data, starting with the alias model header

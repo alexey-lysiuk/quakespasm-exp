@@ -93,6 +93,9 @@ model and pose.
 */
 static void *GLARB_GetXYZOffset (aliashdr_t *hdr, int pose)
 {
+	if (hdr->poseverttype == PV_FLOAT)
+		return (void *) (intptr_t) (hdr->vboxyzofs + (hdr->numverts_vbo * pose * sizeof (meshxyzf_t)) + offsetof (meshxyzf_t, xyz));
+
 	const int xyzoffs = offsetof (meshxyz_t, xyz);
 	return (void *) (currententity->model->vboxyzofs + (hdr->numverts_vbo * pose * sizeof (meshxyz_t)) + xyzoffs);
 }
@@ -107,6 +110,9 @@ given model and pose.
 */
 static void *GLARB_GetNormalOffset (aliashdr_t *hdr, int pose)
 {
+	if (hdr->poseverttype == PV_FLOAT)
+		return (void *) (intptr_t) (hdr->vboxyzofs + (hdr->numverts_vbo * pose * sizeof (meshxyzf_t)) + offsetof (meshxyzf_t, normal));
+
 	const int normaloffs = offsetof (meshxyz_t, normal);
 	return (void *)(currententity->model->vboxyzofs + (hdr->numverts_vbo * pose * sizeof (meshxyz_t)) + normaloffs);
 }
@@ -246,12 +252,23 @@ void GL_DrawAliasFrame_GLSL (aliashdr_t *paliashdr, lerpdata_t lerpdata, gltextu
 	GL_EnableVertexAttribArrayFunc (pose1NormalAttrIndex);
 	GL_EnableVertexAttribArrayFunc (pose2NormalAttrIndex);
 
-	GL_VertexAttribPointerFunc (texCoordsAttrIndex, 2, GL_FLOAT, GL_FALSE, 0, (void *)(intptr_t)currententity->model->vbostofs);
-	GL_VertexAttribPointerFunc (pose1VertexAttrIndex, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof (meshxyz_t), GLARB_GetXYZOffset (paliashdr, lerpdata.pose1));
-	GL_VertexAttribPointerFunc (pose2VertexAttrIndex, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof (meshxyz_t), GLARB_GetXYZOffset (paliashdr, lerpdata.pose2));
-// GL_TRUE to normalize the signed bytes to [-1 .. 1]
-	GL_VertexAttribPointerFunc (pose1NormalAttrIndex, 4, GL_BYTE, GL_TRUE, sizeof (meshxyz_t), GLARB_GetNormalOffset (paliashdr, lerpdata.pose1));
-	GL_VertexAttribPointerFunc (pose2NormalAttrIndex, 4, GL_BYTE, GL_TRUE, sizeof (meshxyz_t), GLARB_GetNormalOffset (paliashdr, lerpdata.pose2));
+	if (paliashdr->poseverttype == PV_FLOAT)
+	{
+		GL_VertexAttribPointerFunc (texCoordsAttrIndex, 2, GL_FLOAT, GL_FALSE, 0, (void *)(intptr_t)paliashdr->vbostofs);
+		GL_VertexAttribPointerFunc (pose1VertexAttrIndex, 3, GL_FLOAT, GL_FALSE, sizeof (meshxyzf_t), GLARB_GetXYZOffset (paliashdr, lerpdata.pose1));
+		GL_VertexAttribPointerFunc (pose2VertexAttrIndex, 3, GL_FLOAT, GL_FALSE, sizeof (meshxyzf_t), GLARB_GetXYZOffset (paliashdr, lerpdata.pose2));
+		GL_VertexAttribPointerFunc (pose1NormalAttrIndex, 4, GL_BYTE, GL_TRUE, sizeof (meshxyzf_t), GLARB_GetNormalOffset (paliashdr, lerpdata.pose1));
+		GL_VertexAttribPointerFunc (pose2NormalAttrIndex, 4, GL_BYTE, GL_TRUE, sizeof (meshxyzf_t), GLARB_GetNormalOffset (paliashdr, lerpdata.pose2));
+	}
+	else
+	{
+		GL_VertexAttribPointerFunc (texCoordsAttrIndex, 2, GL_FLOAT, GL_FALSE, 0, (void *)(intptr_t)currententity->model->vbostofs);
+		GL_VertexAttribPointerFunc (pose1VertexAttrIndex, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof (meshxyz_t), GLARB_GetXYZOffset (paliashdr, lerpdata.pose1));
+		GL_VertexAttribPointerFunc (pose2VertexAttrIndex, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof (meshxyz_t), GLARB_GetXYZOffset (paliashdr, lerpdata.pose2));
+	// GL_TRUE to normalize the signed bytes to [-1 .. 1]
+		GL_VertexAttribPointerFunc (pose1NormalAttrIndex, 4, GL_BYTE, GL_TRUE, sizeof (meshxyz_t), GLARB_GetNormalOffset (paliashdr, lerpdata.pose1));
+		GL_VertexAttribPointerFunc (pose2NormalAttrIndex, 4, GL_BYTE, GL_TRUE, sizeof (meshxyz_t), GLARB_GetNormalOffset (paliashdr, lerpdata.pose2));
+	}
 
 // set uniforms
 	GL_Uniform1fFunc (blendLoc, blend);
@@ -274,7 +291,8 @@ void GL_DrawAliasFrame_GLSL (aliashdr_t *paliashdr, lerpdata_t lerpdata, gltextu
 	}
 
 // draw
-	glDrawElements (GL_TRIANGLES, paliashdr->numindexes, GL_UNSIGNED_SHORT, (void *)(intptr_t)currententity->model->vboindexofs);
+	glDrawElements (GL_TRIANGLES, paliashdr->numindexes, GL_UNSIGNED_SHORT,
+		(void *)(intptr_t)(paliashdr->poseverttype == PV_FLOAT ? paliashdr->vboindexofs : currententity->model->vboindexofs));
 
 // clean up
 	GL_DisableVertexAttribArrayFunc (texCoordsAttrIndex);
@@ -285,6 +303,102 @@ void GL_DrawAliasFrame_GLSL (aliashdr_t *paliashdr, lerpdata_t lerpdata, gltextu
 
 	GL_UseProgramFunc (0);
 	GL_SelectTexture (GL_TEXTURE0);
+
+	rs_aliaspasses += paliashdr->numtris;
+}
+
+/*
+=============
+R_AliasFloatShade
+
+Same lighting model as the vertex shader, see GLAlias_CreateShaders()
+=============
+*/
+static float R_AliasFloatShade (const signed char *normal)
+{
+	float dot = (normal[0] * shadevector[0] + normal[1] * shadevector[1] + normal[2] * shadevector[2]) / 127.f;
+
+	if (dot < 0.f)
+		return 1.f + dot * (13.f / 44.f);
+	return 1.f + dot;
+}
+
+/*
+=============
+GL_DrawAliasFrame_Float
+
+Fixed function drawing of a surface of a model with float poses (MD3, MD5)
+=============
+*/
+static void GL_DrawAliasFrame_Float (aliashdr_t *paliashdr, lerpdata_t lerpdata)
+{
+	const meshxyzf_t	*verts1, *verts2;
+	const aliasmesh_t	*desc;
+	const unsigned short	*indexes;
+	float	vertcolor[4];
+	float	blend, iblend;
+	int		i;
+
+	verts1 = (const meshxyzf_t *)((const byte *)paliashdr + paliashdr->vertexes) + lerpdata.pose1 * paliashdr->numverts_vbo;
+	verts2 = (const meshxyzf_t *)((const byte *)paliashdr + paliashdr->vertexes) + lerpdata.pose2 * paliashdr->numverts_vbo;
+	desc = (const aliasmesh_t *)((const byte *)paliashdr + paliashdr->meshdesc);
+	indexes = (const unsigned short *)((const byte *)paliashdr + paliashdr->indexes);
+
+	if (lerpdata.pose1 != lerpdata.pose2)
+		blend = lerpdata.blend;
+	else
+		blend = 0;
+	iblend = 1.0f - blend;
+
+	vertcolor[3] = entalpha;
+
+	glBegin (GL_TRIANGLES);
+	for (i = 0; i < paliashdr->numindexes; i++)
+	{
+		const int idx = indexes[i];
+		const meshxyzf_t *v1 = verts1 + idx;
+		const meshxyzf_t *v2 = verts2 + idx;
+		const float u = desc[idx].st[0];
+		const float v = desc[idx].st[1];
+
+		if (mtexenabled)
+		{
+			GL_MTexCoord2fFunc (GL_TEXTURE0_ARB, u, v);
+			GL_MTexCoord2fFunc (GL_TEXTURE1_ARB, u, v);
+		}
+		else
+			glTexCoord2f (u, v);
+
+		if (shading)
+		{
+			if (r_drawflat_cheatsafe)
+			{
+				if (i % 3 == 0)
+				{
+					srand((i / 3 + 1) * 2654435761u);
+					glColor3f (rand()%256/255.0, rand()%256/255.0, rand()%256/255.0);
+				}
+			}
+			else
+			{
+				float shade = R_AliasFloatShade ((const signed char *)v1->normal) * iblend;
+				if (blend)
+					shade += R_AliasFloatShade ((const signed char *)v2->normal) * blend;
+				vertcolor[0] = shade * lightcolor[0];
+				vertcolor[1] = shade * lightcolor[1];
+				vertcolor[2] = shade * lightcolor[2];
+				glColor4fv (vertcolor);
+			}
+		}
+
+		if (blend)
+			glVertex3f (v1->xyz[0]*iblend + v2->xyz[0]*blend,
+						v1->xyz[1]*iblend + v2->xyz[1]*blend,
+						v1->xyz[2]*iblend + v2->xyz[2]*blend);
+		else
+			glVertex3f (v1->xyz[0], v1->xyz[1], v1->xyz[2]);
+	}
+	glEnd ();
 
 	rs_aliaspasses += paliashdr->numtris;
 }
@@ -303,6 +417,12 @@ void GL_DrawAliasFrame (aliashdr_t *paliashdr, lerpdata_t lerpdata)
 	float	u,v;
 	float	blend, iblend;
 	qboolean lerping;
+
+	if (paliashdr->poseverttype == PV_FLOAT)
+	{
+		GL_DrawAliasFrame_Float (paliashdr, lerpdata);
+		return;
+	}
 
 	if (lerpdata.pose1 != lerpdata.pose2)
 	{
@@ -627,79 +747,37 @@ void R_SetupAliasLighting (entity_t	*e)
 
 /*
 =================
-R_DrawAliasModel -- johnfitz -- almost completely rewritten
+GL_DrawAliasFrameAllSurfaces
+
+For untextured drawing (shadows, showtris)
 =================
 */
-void R_DrawAliasModel (entity_t *e)
+static void GL_DrawAliasFrameAllSurfaces (aliashdr_t *paliashdr, lerpdata_t lerpdata)
 {
-	aliashdr_t	*paliashdr;
-	int		anim, skinnum;
+	while (1)
+	{
+		GL_DrawAliasFrame (paliashdr, lerpdata);
+
+		if (!paliashdr->nextsurface)
+			break;
+		paliashdr = (aliashdr_t *) ((byte *)paliashdr + paliashdr->nextsurface);
+	}
+}
+
+/*
+=================
+R_DrawAliasSurface
+
+Sets up textures and draws one surface of an alias model
+=================
+*/
+static void R_DrawAliasSurface (entity_t *e, aliashdr_t *paliashdr, lerpdata_t lerpdata)
+{
+	int			anim, skinnum;
 	gltexture_t	*tx, *fb;
-	lerpdata_t	lerpdata;
-	qboolean	alphatest = !!(e->model->flags & MF_HOLEY);
-	float		fovscale = 1.0f;
 
-	//
-	// setup pose/lerp data -- do it first so we don't miss updates due to culling
-	//
-	paliashdr = (aliashdr_t *)Mod_Extradata (e->model);
-	R_SetupAliasFrame (paliashdr, e->frame, &lerpdata);
-	R_SetupEntityTransform (e, &lerpdata);
-
-	//
-	// cull it
-	//
-	if (R_CullModelForEntity(e))
-		return;
-
-	//
-	// transform it
-	//
-	if (e == &cl.viewent && scr_fov.value > 90.f && cl_gun_fovscale.value)
-		fovscale = tan(scr_fov.value * (0.5f * M_PI / 180.f));
-
-	glPushMatrix ();
-	R_RotateForEntity (lerpdata.origin, lerpdata.angles, e->scale);
-	glTranslatef (paliashdr->scale_origin[0], paliashdr->scale_origin[1] * fovscale, paliashdr->scale_origin[2] * fovscale);
-	glScalef (paliashdr->scale[0], paliashdr->scale[1] * fovscale, paliashdr->scale[2] * fovscale);
-
-	//
-	// random stuff
-	//
-	if (gl_smoothmodels.value && !r_drawflat_cheatsafe)
-		glShadeModel (GL_SMOOTH);
-	if (gl_affinemodels.value)
-		glHint (GL_PERSPECTIVE_CORRECTION_HINT, GL_FASTEST);
-	overbright = !!gl_overbright_models.value;
 	shading = true;
 
-	//
-	// set up for alpha blending
-	//
-	if (r_drawflat_cheatsafe || r_lightmap_cheatsafe) //no alpha in drawflat or lightmap mode
-		entalpha = 1;
-	else
-		entalpha = ENTALPHA_DECODE(e->alpha);
-	if (entalpha == 0)
-		goto cleanup;
-	if (entalpha < 1)
-	{
-		if (!gl_texture_env_combine) overbright = false; //overbright can't be done in a single pass without combiners
-		glDepthMask(GL_FALSE);
-		glEnable(GL_BLEND);
-	}
-	else if (alphatest)
-		glEnable (GL_ALPHA_TEST);
-
-	//
-	// set up lighting
-	//
-	rs_aliaspolys += paliashdr->numtris;
-	R_SetupAliasLighting (e);
-
-	//
-	// set up textures
-	//
 	GL_DisableMultitexture();
 	anim = (int)(cl.time*10) & 3;
 	skinnum = e->skinnum;
@@ -713,7 +791,7 @@ void R_DrawAliasModel (entity_t *e)
 	fb = paliashdr->fbtextures[skinnum][anim];
 	if (e->colormap != vid.colormap && !gl_nocolors.value)
 	{
-		if ((uintptr_t)e >= (uintptr_t)&cl_entities[1] && (uintptr_t)e <= (uintptr_t)&cl_entities[cl.maxclients]) /* && !strcmp (currententity->model->name, "progs/player.mdl") */
+		if (paliashdr->poseverttype == PV_QUAKE1 && (uintptr_t)e >= (uintptr_t)&cl_entities[1] && (uintptr_t)e <= (uintptr_t)&cl_entities[cl.maxclients]) /* && !strcmp (currententity->model->name, "progs/player.mdl") */
 			tx = playertextures[e - cl_entities - 1];
 	}
 	if (!gl_fullbrights.value)
@@ -892,6 +970,95 @@ void R_DrawAliasModel (entity_t *e)
 			}
 		}
 	}
+}
+
+/*
+=================
+R_DrawAliasModel -- johnfitz -- almost completely rewritten
+=================
+*/
+void R_DrawAliasModel (entity_t *e)
+{
+	aliashdr_t	*paliashdr, *surf;
+	lerpdata_t	lerpdata;
+	qboolean	alphatest = !!(e->model->flags & MF_HOLEY);
+	float		fovscale = 1.0f;
+
+	//
+	// setup pose/lerp data -- do it first so we don't miss updates due to culling
+	//
+	paliashdr = (aliashdr_t *)Mod_Extradata (e->model);
+	R_SetupAliasFrame (paliashdr, e->frame, &lerpdata);
+	R_SetupEntityTransform (e, &lerpdata);
+
+	//
+	// cull it
+	//
+	if (R_CullModelForEntity(e))
+		return;
+
+	//
+	// transform it
+	//
+	if (e == &cl.viewent && scr_fov.value > 90.f && cl_gun_fovscale.value)
+		fovscale = tan(scr_fov.value * (0.5f * M_PI / 180.f));
+
+	glPushMatrix ();
+	R_RotateForEntity (lerpdata.origin, lerpdata.angles, e->scale);
+	glTranslatef (paliashdr->scale_origin[0], paliashdr->scale_origin[1] * fovscale, paliashdr->scale_origin[2] * fovscale);
+	glScalef (paliashdr->scale[0], paliashdr->scale[1] * fovscale, paliashdr->scale[2] * fovscale);
+
+	//
+	// random stuff
+	//
+	if (gl_smoothmodels.value && !r_drawflat_cheatsafe)
+		glShadeModel (GL_SMOOTH);
+	if (gl_affinemodels.value)
+		glHint (GL_PERSPECTIVE_CORRECTION_HINT, GL_FASTEST);
+	overbright = !!gl_overbright_models.value;
+	shading = true;
+
+	//
+	// set up for alpha blending
+	//
+	if (r_drawflat_cheatsafe || r_lightmap_cheatsafe) //no alpha in drawflat or lightmap mode
+		entalpha = 1;
+	else
+		entalpha = ENTALPHA_DECODE(e->alpha);
+	if (entalpha == 0)
+		goto cleanup;
+	if (entalpha < 1)
+	{
+		if (!gl_texture_env_combine) overbright = false; //overbright can't be done in a single pass without combiners
+		glDepthMask(GL_FALSE);
+		glEnable(GL_BLEND);
+	}
+	else if (alphatest)
+		glEnable (GL_ALPHA_TEST);
+
+	//
+	// set up lighting
+	//
+	for (surf = paliashdr; ; surf = (aliashdr_t *) ((byte *)surf + surf->nextsurface))
+	{
+		rs_aliaspolys += surf->numtris;
+		if (!surf->nextsurface)
+			break;
+	}
+	R_SetupAliasLighting (e);
+
+	//
+	// set up textures and draw it
+	//
+	surf = paliashdr;
+	while (1)
+	{
+		R_DrawAliasSurface (e, surf, lerpdata);
+
+		if (!surf->nextsurface)
+			break;
+		surf = (aliashdr_t *) ((byte *)surf + surf->nextsurface);
+	}
 
 cleanup:
 	glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
@@ -963,7 +1130,7 @@ void GL_DrawAliasShadow (entity_t *e)
 	glDisable (GL_TEXTURE_2D);
 	shading = false;
 	glColor4f(0,0,0,entalpha * 0.5);
-	GL_DrawAliasFrame (paliashdr, lerpdata);
+	GL_DrawAliasFrameAllSurfaces (paliashdr, lerpdata);
 	glEnable (GL_TEXTURE_2D);
 	glDisable (GL_BLEND);
 	glDepthMask(GL_TRUE);
@@ -1000,7 +1167,7 @@ void R_DrawAliasModel_ShowTris (entity_t *e)
 
 	shading = false;
 	glColor3f(1,1,1);
-	GL_DrawAliasFrame (paliashdr, lerpdata);
+	GL_DrawAliasFrameAllSurfaces (paliashdr, lerpdata);
 
 	glPopMatrix ();
 }

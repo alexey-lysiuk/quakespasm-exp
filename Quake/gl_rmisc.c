@@ -284,6 +284,10 @@ void R_TranslateNewPlayerSkin (int playernum)
 
 	paliashdr = (aliashdr_t *)Mod_Extradata (currententity->model);
 
+	// only MDL has 8-bit skins that can be recolored
+	if (paliashdr->poseverttype != PV_QUAKE1)
+		return;
+
 	skinnum = currententity->skinnum;
 
 	//TODO: move these tests to the place where skinnum gets received from the server
