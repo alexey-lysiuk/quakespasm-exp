@@ -27,7 +27,6 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define STB_IMAGE_WRITE_STATIC
 #include "stb_image_write.h"
 
-#define LODEPNG_NO_COMPILE_DECODER
 #define LODEPNG_NO_COMPILE_CPP
 #define LODEPNG_NO_COMPILE_ANCILLARY_CHUNKS
 #define LODEPNG_NO_COMPILE_ERROR_TEXT
@@ -71,6 +70,37 @@ static inline int Buf_GetC(stdio_buffer_t *buf)
 
 /*
 ============
+Image_LoadPNG
+
+returns a pointer to hunk allocated RGBA data
+============
+*/
+static byte *Image_LoadPNG (const char *filename, int *width, int *height)
+{
+	byte		*file, *pixels = NULL, *data = NULL;
+	unsigned	w, h;
+	size_t		filesize;
+
+	file = COM_LoadMallocFile (filename, NULL);
+	if (!file)
+		return NULL;
+	filesize = com_filesize;
+
+	if (lodepng_decode32 (&pixels, &w, &h, file, filesize) == 0 && w > 0 && h > 0 && w <= 16384 && h <= 16384)
+	{
+		data = (byte *) Hunk_Alloc (w * h * 4);
+		memcpy (data, pixels, w * h * 4);
+		*width = w;
+		*height = h;
+	}
+
+	free (pixels);
+	free (file);
+	return data;
+}
+
+/*
+============
 Image_LoadImage
 
 returns a pointer to hunk allocated RGBA data
@@ -86,6 +116,14 @@ byte *Image_LoadImage (const char *name, int *width, int *height)
 	COM_FOpenFile (loadfilename, &f, NULL);
 	if (f)
 		return Image_LoadTGA (f, width, height);
+
+	q_snprintf (loadfilename, sizeof(loadfilename), "%s.png", name);
+	if (COM_FileExists (loadfilename, NULL))
+	{
+		byte *data = Image_LoadPNG (loadfilename, width, height);
+		if (data)
+			return data;
+	}
 
 	q_snprintf (loadfilename, sizeof(loadfilename), "%s.pcx", name);
 	COM_FOpenFile (loadfilename, &f, NULL);
