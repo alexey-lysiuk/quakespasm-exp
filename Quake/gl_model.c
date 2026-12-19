@@ -3240,9 +3240,56 @@ static void Mod_EncodeNormal (const float n[3], signed char out[4])
 =================
 Mod_LoadAltSkinFrame
 
-Loads an external image with optional glow/luma image for a skin frame
+Loads an external image (or Quake LMP) with optional glow/luma image for a skin frame
 =================
 */
+static qboolean Mod_LoadAltSkinLMP (qmodel_t *mod, aliashdr_t *hdr, int skin, int frame, const char *name)
+{
+	char		filename[MAX_QPATH], glowname[MAX_QPATH];
+	byte		*file;
+	int			width, height;
+	unsigned	texflags = TEXPREF_MIPMAP;
+	int			mark = Hunk_LowMark ();
+
+	q_snprintf (filename, sizeof(filename), "%s.lmp", name);
+	file = COM_LoadHunkFile (filename, NULL);
+	if (!file || com_filesize < 8)
+	{
+		Hunk_FreeToLowMark (mark);
+		return false;
+	}
+
+	width = LittleLong (((int *)file)[0]);
+	height = LittleLong (((int *)file)[1]);
+	if (width < 1 || height < 1 || width > 4096 || height > 4096 || (size_t)com_filesize < 8 + (size_t)width * height)
+	{
+		Hunk_FreeToLowMark (mark);
+		return false;
+	}
+
+	if (mod->flags & MF_HOLEY)
+		texflags |= TEXPREF_ALPHA;
+
+	// the offset is relative to the start of the file, for texture reloading
+	if (Mod_CheckFullbrights (file + 8, width * height))
+	{
+		hdr->gltextures[skin][frame] = TexMgr_LoadImage (mod, filename, width, height,
+			SRC_INDEXED, file + 8, filename, 8, texflags | TEXPREF_NOBRIGHT);
+		q_snprintf (glowname, sizeof(glowname), "%s_glow", filename);
+		hdr->fbtextures[skin][frame] = TexMgr_LoadImage (mod, glowname, width, height,
+			SRC_INDEXED, file + 8, filename, 8, texflags | TEXPREF_FULLBRIGHT);
+	}
+	else
+	{
+		hdr->gltextures[skin][frame] = TexMgr_LoadImage (mod, filename, width, height,
+			SRC_INDEXED, file + 8, filename, 8, texflags);
+		hdr->fbtextures[skin][frame] = NULL;
+	}
+
+	Hunk_FreeToLowMark (mark);
+	return true;
+}
+
 static qboolean Mod_LoadAltSkinFrame (qmodel_t *mod, aliashdr_t *hdr, int skin, int frame, const char *name)
 {
 	char		glowname[MAX_QPATH];
@@ -3254,7 +3301,7 @@ static qboolean Mod_LoadAltSkinFrame (qmodel_t *mod, aliashdr_t *hdr, int skin, 
 	if (!data)
 	{
 		Hunk_FreeToLowMark (mark);
-		return false;
+		return Mod_LoadAltSkinLMP (mod, hdr, skin, frame, name);
 	}
 
 	hdr->gltextures[skin][frame] = TexMgr_LoadImage (mod, name, width, height,
